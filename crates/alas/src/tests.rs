@@ -1,3 +1,15 @@
+/// 即使 WebUI 在本机，IPv6 也不应进入网络连接。
+#[test]
+fn rejects_ipv6_webui() {
+    for url in [
+        "http://[::1]",
+        "https://[fd00::1]",
+        "http://[::ffff:127.0.0.1]",
+    ] {
+        assert!(Alas::new(url, "").is_err(), "{url}");
+    }
+}
+
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};

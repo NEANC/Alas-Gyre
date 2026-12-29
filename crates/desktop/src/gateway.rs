@@ -29,6 +29,9 @@ pub fn check(settings: Settings, generation: u64, delay: bool) -> Task<Message> 
     Task::future(async move {
         if delay {
             sleep(Duration::from_secs(4)).await;
+            if Settings::load().is_ok_and(|latest| latest != settings) {
+                return Message::ExternalSettings(generation);
+            }
         }
         let (route, warning) = detect(&settings).await;
         Message::Detected(generation, route, warning)
@@ -71,7 +74,7 @@ impl Connection {
             Route::Custom => Client::custom(cfg)?.context("未配置独立网关地址")?,
             Route::Local => Client::new(cfg),
             Route::Embedded => {
-                let gateway = Gateway::bind(0)?;
+                let gateway = Gateway::embedded()?;
                 let port = gateway.port()?;
                 embedded_port = Some(port);
                 serve = Task::perform(gateway.serve(cfg.clone()), move |result| {

@@ -1,4 +1,7 @@
-use super::{App, Message};
+use super::{
+    App, Message,
+    settings::{Draft, Key, Page},
+};
 use gyre::{Action, Instance, Settings, Status, Transport};
 use iced::{
     Center, Color, Element, Fill, Font, Theme, border, color, font, mouse, theme,
@@ -251,6 +254,7 @@ impl App {
         let menu = self.menu.as_ref() == Some(name);
         let (label, accent, command) = match action {
             Some(_) if menu => ("重启", palette.warning, Some(Action::Restart)),
+            _ if self.panel.read_only => ("只读", muted, None),
             Some(Action::Start) => ("启动", palette.success, action),
             Some(Action::Stop) => ("停止", palette.danger, action),
             _ if self.panel.pending.contains(name) => ("处理中", muted, None),
@@ -327,13 +331,9 @@ impl App {
         area.into()
     }
 
-    /// 编辑副本，保存前保留原连接及窗口行为。
-    fn settings_view<'a>(&'a self, draft: &'a Settings) -> Element<'a, Message> {
+    /// 常规连接参数与本机独立网关分开编辑。
+    fn general_form<'a>(&'a self, draft: &'a Settings, muted: Color) -> Element<'a, Message> {
         let palette = self.theme.palette();
-        let muted = Color {
-            a: 0.65,
-            ..palette.text
-        };
         let mut form = column![
             text("WebUI 地址").size(13).color(muted),
             text_input("http://127.0.0.1:22267", &draft.webui_url)
@@ -346,14 +346,14 @@ impl App {
                 .on_input(Message::Password)
                 .size(14)
                 .padding(10),
-            text("独立网关地址（留空自动检测本机）")
+            text("自定义网关地址（留空自动检测本机）")
                 .size(13)
                 .color(muted),
             text_input("https://gateway.example.com", &draft.gateway_url)
                 .on_input(Message::GatewayUrl)
                 .size(14)
                 .padding(10),
-            text("独立网关令牌").size(13).color(muted),
+            text("自定义网关令牌").size(13).color(muted),
             text_input("本机可留空，远端必填", &draft.gateway_token)
                 .secure(true)
                 .on_input(Message::GatewayToken)
@@ -387,17 +387,187 @@ impl App {
         if let Some(warning) = &self.gateway_warning {
             form = form.push(text(warning).size(12).color(palette.warning));
         }
+        form.into()
+    }
+
+    /// 查看、复制和重置两个独立凭据，明文不进入按钮消息。
+    fn key_row<'a>(&'a self, form: &'a Draft, key: Key, muted: Color) -> Element<'a, Message> {
+        let palette = self.theme.palette();
+        let visible = form.visible == Some(key);
+        let value = key.value(&form.settings);
+        let label = if value != key.value(&self.settings) {
+            format!("{} · 待保存", key.label())
+        } else {
+            key.label().to_owned()
+        };
+        let tools = row![
+            text(label).size(13).width(Fill),
+            button_for(
+                if visible { "隐藏" } else { "显示" },
+                Some(Message::Reveal(key)),
+                None
+            )
+            .width(50)
+            .padding([4, 5]),
+            button_for("复制", Some(Message::CopyToken(key)), Some(palette.primary))
+                .width(50)
+                .padding([4, 5]),
+            button_for("重置", Some(Message::Reset(key)), Some(palette.danger))
+                .width(50)
+                .padding([4, 5]),
+        ]
+        .spacing(5)
+        .align_y(Center);
+        container(
+            column![
+                tools,
+                text(if visible {
+                    value
+                } else {
+                    "•••• •••• •••• ••••"
+                })
+                .color(if visible { palette.text } else { muted })
+                .size(13)
+                .font(Font::MONOSPACE)
+                .wrapping(text::Wrapping::Glyph),
+            ]
+            .spacing(5),
+        )
+        .padding([8, 10])
+        .width(Fill)
+        .style(move |_| container::Style {
+            background: Some(
+                Color {
+                    a: 0.045,
+                    ..palette.text
+                }
+                .into(),
+            ),
+            border: border::rounded(8),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// 独立网关配置与可复制的第三方入口保持同步。
+    fn gateway_form<'a>(&'a self, form: &'a Draft, muted: Color) -> Element<'a, Message> {
+        let palette = self.theme.palette();
+        let fields = row![
+            column![
+                text("监听地址 · IPv4").size(13).color(muted),
+                text_input("127.0.0.1", &form.address)
+                    .on_input(Message::BindAddress)
+                    .size(14)
+                    .padding(8)
+            ]
+            .spacing(5)
+            .width(Fill),
+            column![
+                text("端口").size(13).color(muted),
+                text_input("27667", &form.port)
+                    .on_input(Message::BindPort)
+                    .size(14)
+                    .padding(8)
+            ]
+            .spacing(5)
+            .width(90),
+        ]
+        .spacing(8);
+        let mut body = column![
+            fields,
+            self.key_row(form, Key::ReadOnly, muted),
+            self.key_row(form, Key::ReadWrite, muted),
+            text("第三方连接地址").size(13).color(muted),
+        ]
+        .spacing(9);
+        if let Some(urls) = form.urls() {
+            for url in urls {
+                body = body.push(
+                    row![
+                        text(url.clone()).size(13).width(Fill),
+                        button_for("复制", Some(Message::CopyUrl(url)), Some(palette.primary))
+                            .width(50)
+                            .padding([4, 5]),
+                    ]
+                    .align_y(Center)
+                    .spacing(4),
+                );
+            }
+        }
+        let detail = if form.address.trim() == "0.0.0.0" {
+            "以上为本机入口，其他设备请改用本机网卡的 IPv4 地址。"
+        } else {
+            "需单独运行 gyre-gateway.exe。内置网关始终只限本机。"
+        };
+        body.push(text(detail).size(12).color(muted)).into()
+    }
+
+    /// 用独立确认页展示用户即将开放的具体端点，不在第一次保存时绑定。
+    fn confirm_view(&self, addr: std::net::SocketAddrV4) -> Element<'_, Message> {
+        let palette = self.theme.palette();
+        let risk = if addr.ip().is_unspecified() {
+            "这会监听所有 IPv4 网卡，包括公网和虚拟网卡。"
+        } else {
+            "这个地址不属于回环或私有网段。其他网络上的设备可能访问此网关。"
+        };
+        column![
+            space().height(24),
+            text("确认开放独立网关").size(19).color(palette.warning),
+            text(addr.to_string()).size(17),
+            text(risk).size(14),
+            text("HTTP 和 WS 以明文传输令牌。获得读写令牌的设备可以启动、停止和重启 ALAS。请仅允许可信设备访问。").size(14),
+            text("如果只在本机使用，建议返回并填写 127.0.0.1。").size(13),
+            button_for("确认开放并保存", self.panel.pending.is_empty().then_some(Message::ConfirmBind), Some(palette.danger)),
+            button_for("返回修改", Some(Message::Page(Page::Gateway)), None),
+        ].spacing(16).into()
+    }
+
+    /// 两个设置页共用保存操作，取消时丢弃所有草稿。
+    fn settings_view<'a>(&'a self, draft: &'a Draft) -> Element<'a, Message> {
+        let palette = self.theme.palette();
+        let muted = Color {
+            a: 0.65,
+            ..palette.text
+        };
+        let content = match draft.page {
+            Page::General => self.general_form(&draft.settings, muted),
+            Page::Gateway => self.gateway_form(draft, muted),
+            Page::Confirm(addr) => return self.confirm_view(addr),
+        };
+        let tabs = row![
+            button_for(
+                "常规",
+                Some(Message::Page(Page::General)),
+                (draft.page == Page::General).then_some(palette.primary)
+            ),
+            button_for(
+                "本机独立网关",
+                Some(Message::Page(Page::Gateway)),
+                (draft.page == Page::Gateway).then_some(palette.primary)
+            ),
+        ]
+        .spacing(6);
         let current = match &self.connection {
             Some(link) => match link.embedded_port {
-                Some(port) => format!("内置网关  {port}  ·  本机检测端口  {}", draft.gateway_port),
+                Some(port) => format!(
+                    "内置网关  {port}  ·  本机检测端口  {}",
+                    self.settings.gateway_port
+                ),
                 None => format!("当前连接  {}", link.route.label()),
             },
-            None => format!("检测本机独立网关  {}", draft.gateway_port),
+            None => format!("检测本机独立网关  {}", self.settings.gateway_port),
         };
         let save = self.panel.pending.is_empty().then_some(Message::Save);
         column![
-            scrollable(form).height(Fill),
-            text(current).size(12).color(muted),
+            tabs,
+            scrollable(content).height(Fill),
+            text(draft.hint.as_deref().unwrap_or(&current).to_owned())
+                .size(12)
+                .color(if draft.hint.is_some() {
+                    palette.primary
+                } else {
+                    muted
+                }),
             row![
                 button_for("取消", Some(Message::Cancel), None),
                 button_for(

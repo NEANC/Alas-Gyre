@@ -3,12 +3,14 @@
 mod control;
 mod gateway;
 mod platform;
+mod settings;
 mod view;
 
 use control::Panel;
 use gateway::{Connection, Route};
 use gyre::{Action, Instance, Settings, Snapshot, Transport};
 use iced::{Font, Size, Subscription, Task, Theme, system, theme, window};
+use settings::{Draft, Key, Page};
 use std::time::Duration;
 
 const MAIN: Size = Size::new(358.0, 432.0);
@@ -16,7 +18,7 @@ const SETTINGS: Size = Size::new(358.0, 548.0);
 
 struct App {
     settings: Settings,
-    draft: Option<Settings>,
+    draft: Option<Draft>,
     connection: Option<Connection>,
     generation: u64,
     gateway_warning: Option<String>,
@@ -34,6 +36,7 @@ enum Message {
     Opened(window::Id),
     Theme(theme::Mode),
     Detected(u64, Route, Option<String>),
+    ExternalSettings(u64),
     GatewayStopped(u64, String),
     Snapshot(u64, Transport, Snapshot),
     Control(u64, String, Action),
@@ -48,6 +51,14 @@ enum Message {
     Password(String),
     GatewayUrl(String),
     GatewayToken(String),
+    Page(Page),
+    BindAddress(String),
+    BindPort(String),
+    Reveal(Key),
+    Reset(Key),
+    CopyToken(Key),
+    CopyUrl(String),
+    ConfirmBind,
     Autostart(bool),
     CloseToTray(bool),
     AlwaysOnTop(bool),
@@ -99,7 +110,7 @@ impl App {
         let tray = platform::tray();
         let notice = tray.as_ref().err().map(|e| format!("托盘不可用：{e}"));
         let app = Self {
-            draft: first_run.then(|| settings.clone()),
+            draft: first_run.then(|| Draft::new(&settings)),
             settings,
             connection: None,
             generation: 0,
@@ -198,23 +209,45 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// 其他客户端保存后丢弃旧连接，避免用旧凭据重新启动内置服务。
+    fn reload_settings(&mut self) -> bool {
+        if self.panel.pending.is_empty()
+            && let Ok(latest) = Settings::load()
+            && latest != self.settings
+        {
+            self.settings = latest;
+            self.disconnect();
+            return true;
+        }
+        false
+    }
+
     /// 校验配置，保持注册表和配置文件一致。
-    fn save(&mut self) -> anyhow::Result<()> {
-        let Some(draft) = self.draft.as_mut() else {
+    fn save(&mut self, confirmed: bool) -> anyhow::Result<()> {
+        let Some(form) = self.draft.as_mut() else {
             return Ok(());
         };
-        draft.webui_url = draft.webui_url.trim().to_owned();
-        draft.gateway_url = draft.gateway_url.trim().to_owned();
-        draft.gateway_token = draft.gateway_token.trim().to_owned();
-        if draft.gateway_url.is_empty() {
-            draft.gateway_token.clear();
+        let Some(draft) = form.prepare(confirmed)? else {
+            self.notice = None;
+            return Ok(());
+        };
+        if draft.listen_addr() != self.settings.listen_addr() {
+            // 绑定临时端口确认该地址属于本机，不对外监听或占用运行中的端口。
+            let check = tokio::net::TcpSocket::new_v4()?;
+            let port = if self.settings.gateway_port == draft.gateway_port {
+                0
+            } else {
+                draft.gateway_port
+            };
+            check
+                .bind((draft.gateway_bind, port).into())
+                .map_err(|_| anyhow::anyhow!("请检查监听地址是否属于本机、端口是否已占用"))?;
         }
-        draft.validate()?;
         let startup_changed = draft.autostart != self.settings.autostart;
         if startup_changed {
             platform::autostart(draft.autostart)?;
         }
-        if let Err(error) = draft.save() {
+        if let Err(error) = draft.save(&self.settings) {
             if startup_changed {
                 platform::autostart(self.settings.autostart)?;
             }
@@ -223,8 +256,11 @@ impl App {
         let changed = draft.webui_url != self.settings.webui_url
             || draft.password != self.settings.password
             || draft.gateway_url != self.settings.gateway_url
-            || draft.gateway_token != self.settings.gateway_token;
-        self.settings = draft.clone();
+            || draft.gateway_token != self.settings.gateway_token
+            || draft.listen_addr() != self.settings.listen_addr()
+            || draft.token != self.settings.token
+            || draft.readonly_token != self.settings.readonly_token;
+        self.settings = draft;
         if changed {
             self.disconnect();
         }
@@ -250,6 +286,15 @@ impl App {
             Message::Detected(generation, route, warning) => {
                 if generation == self.generation {
                     return self.select_gateway(route, warning);
+                }
+            }
+            Message::ExternalSettings(generation) => {
+                if generation == self.generation {
+                    let changed = self.draft.is_none() && self.reload_settings();
+                    return Task::batch([
+                        self.layout(false),
+                        gateway::check(self.settings.clone(), self.generation, !changed),
+                    ]);
                 }
             }
             Message::GatewayStopped(generation, error) => {
@@ -321,7 +366,14 @@ impl App {
             }
             Message::Settings => {
                 self.notice = None;
-                self.draft = Some(self.settings.clone());
+                let changed = self.reload_settings();
+                self.draft = Some(Draft::new(&self.settings));
+                if changed {
+                    return Task::batch([
+                        self.layout(false),
+                        gateway::check(self.settings.clone(), self.generation, false),
+                    ]);
+                }
                 return self.layout(false);
             }
             Message::Cancel => {
@@ -329,9 +381,14 @@ impl App {
                 self.notice = None;
                 return self.layout(false);
             }
-            Message::Save if self.panel.pending.is_empty() => {
+            Message::Save | Message::ConfirmBind if self.panel.pending.is_empty() => {
                 let generation = self.generation;
-                if let Err(error) = self.save() {
+                if let Err(error) = self.save(matches!(message, Message::ConfirmBind)) {
+                    if let Some(form) = self.draft.as_mut()
+                        && matches!(form.page, Page::Confirm(_))
+                    {
+                        form.select(Page::Gateway);
+                    }
                     self.notice = Some(format!("保存失败：{error}"));
                 } else if generation != self.generation {
                     return Task::batch([
@@ -342,40 +399,80 @@ impl App {
                     return self.layout(false);
                 }
             }
-            Message::Save => {}
+            Message::Save | Message::ConfirmBind => {}
+            Message::Page(page) => {
+                if let Some(form) = &mut self.draft {
+                    self.notice = None;
+                    form.select(page);
+                }
+            }
+            Message::BindAddress(value) => {
+                if let Some(form) = &mut self.draft {
+                    form.address = value;
+                    form.select(Page::Gateway);
+                }
+            }
+            Message::BindPort(value) => {
+                if let Some(form) = &mut self.draft {
+                    form.port = value;
+                    form.select(Page::Gateway);
+                }
+            }
+            Message::Reveal(key) => {
+                if let Some(form) = &mut self.draft {
+                    form.reveal(key);
+                }
+            }
+            Message::Reset(key) => {
+                if let Some(form) = &mut self.draft {
+                    form.reset(key);
+                }
+            }
+            Message::CopyToken(key) => {
+                if let Some(form) = &mut self.draft {
+                    form.hint = Some(format!("已复制{}，请妥善保管", key.label()));
+                    return iced::clipboard::write(key.value(&form.settings).to_owned());
+                }
+            }
+            Message::CopyUrl(url) => {
+                if let Some(form) = &mut self.draft {
+                    form.hint = Some("已复制连接地址".into());
+                    return iced::clipboard::write(url);
+                }
+            }
             Message::Url(url) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.webui_url = url;
+                    draft.settings.webui_url = url;
                 }
             }
             Message::Password(password) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.password = password;
+                    draft.settings.password = password;
                 }
             }
             Message::GatewayUrl(url) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.gateway_url = url;
+                    draft.settings.gateway_url = url;
                 }
             }
             Message::GatewayToken(token) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.gateway_token = token;
+                    draft.settings.gateway_token = token;
                 }
             }
             Message::Autostart(enabled) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.autostart = enabled;
+                    draft.settings.autostart = enabled;
                 }
             }
             Message::CloseToTray(enabled) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.close_to_tray = enabled;
+                    draft.settings.close_to_tray = enabled;
                 }
             }
             Message::AlwaysOnTop(enabled) => {
                 if let Some(draft) = &mut self.draft {
-                    draft.always_on_top = enabled;
+                    draft.settings.always_on_top = enabled;
                 }
             }
             Message::Drag => {
@@ -384,6 +481,9 @@ impl App {
                 }
             }
             Message::Minimize => {
+                if let Some(form) = &mut self.draft {
+                    form.visible = None;
+                }
                 if let Some(id) = self.window {
                     return window::minimize(id, true);
                 }
@@ -394,6 +494,7 @@ impl App {
                 return self.layout(true);
             }
             Message::Close if self.settings.close_to_tray && self.tray.is_some() => {
+                self.draft = None;
                 if let Some(id) = self.window {
                     return window::set_mode(id, window::Mode::Hidden);
                 }
@@ -438,6 +539,7 @@ mod tests {
                 task: None,
             }],
             error: None,
+            read_only: false,
         };
         let _ = app.update(Message::Snapshot(
             old,

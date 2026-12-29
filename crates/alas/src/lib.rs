@@ -4,13 +4,53 @@ use futures_util::{SinkExt, StreamExt, stream};
 use protocol::{ASIDE, Frame, HEADER, RUNNING, SWITCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpStream, sync::Mutex, time::timeout};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpSocket, TcpStream, lookup_host},
+    sync::Mutex,
+    time::timeout,
+};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    tungstenite::{self, Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use url::Url;
+
+/// 只尝试 IPv4 结果，保留原始域名供握手和 TLS 校验。本机探测绑定源地址，防止把密钥发向其他主机。
+pub async fn connect_ipv4(
+    request: tungstenite::handshake::client::Request,
+    config: Option<WebSocketConfig>,
+    local_ip: Ipv4Addr,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, tungstenite::Error> {
+    let uri = request.uri().clone();
+    let host = uri.host().ok_or(tungstenite::error::UrlError::NoHostName)?;
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let mut last = std::io::ErrorKind::AddrNotAvailable.into();
+    for addr in lookup_host((host, port))
+        .await?
+        .filter(|addr| addr.is_ipv4())
+    {
+        let socket = TcpSocket::new_v4()?;
+        if !local_ip.is_unspecified() {
+            socket.bind((local_ip, 0).into())?;
+        }
+        match socket.connect(addr).await {
+            Ok(stream) => {
+                return client_async_tls_with_config(request, stream, config, None)
+                    .await
+                    .map(|(ws, _)| ws);
+            }
+            Err(err) => last = err,
+        }
+    }
+    Err(tungstenite::Error::Io(last))
+}
 
 #[derive(Clone)]
 pub struct Alas {
@@ -58,6 +98,7 @@ impl Alas {
         ensure!(
             matches!(url.scheme(), "http" | "https")
                 && url.has_host()
+                && !matches!(url.host(), Some(url::Host::Ipv6(_)))
                 && url.port() != Some(0)
                 && url.path() == "/"
                 && url.username().is_empty()
@@ -152,9 +193,9 @@ impl Alas {
                 .map_err(|_| anyhow::anyhow!("ALAS 地址无效"))?,
         );
         let config = WebSocketConfig::default().max_message_size(Some(8 << 20));
-        let (ws, _) = timeout(
+        let ws = timeout(
             Duration::from_secs(5),
-            connect_async_with_config(request, Some(config), false),
+            connect_ipv4(request, Some(config), Ipv4Addr::UNSPECIFIED),
         )
         .await
         .map_err(|_| anyhow::anyhow!("ALAS 连接超时"))?

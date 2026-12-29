@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::ErrorKind,
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -16,6 +17,8 @@ pub use client::{Client, Transport};
 pub struct Snapshot {
     pub instances: Vec<Instance>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -23,7 +26,13 @@ pub struct Settings {
     pub webui_url: String,
     pub password: String,
     pub token: String,
+    #[serde(default)]
+    pub readonly_token: String,
+    #[serde(default = "loopback")]
+    pub gateway_bind: Ipv4Addr,
     pub gateway_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_bind: Option<SocketAddrV4>,
     #[serde(default)]
     pub gateway_url: String,
     #[serde(default)]
@@ -33,14 +42,27 @@ pub struct Settings {
     pub always_on_top: bool,
 }
 
+/// 旧配置只能在本机回环上监听。
+fn loopback() -> Ipv4Addr {
+    Ipv4Addr::LOCALHOST
+}
+
+/// 两种权限独立生成凭据，沿用现有令牌格式。
+pub fn new_token() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 impl Default for Settings {
     /// 新安装使用独立的网关密钥，和 ALAS 原生密码分开。
     fn default() -> Self {
         Self {
             webui_url: "http://127.0.0.1:22267".into(),
             password: String::new(),
-            token: format!("{:032x}", rand::random::<u128>()),
+            token: new_token(),
+            readonly_token: new_token(),
+            gateway_bind: loopback(),
             gateway_port: 27667,
+            confirmed_bind: None,
             gateway_url: String::new(),
             gateway_token: String::new(),
             autostart: false,
@@ -51,6 +73,27 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 独立进程使用的 IPv4 监听端点。
+    pub fn listen_addr(&self) -> SocketAddrV4 {
+        SocketAddrV4::new(self.gateway_bind, self.gateway_port)
+    }
+
+    /// 通配地址只用于绑定，本机检测与连接使用回环。
+    pub fn local_addr(&self) -> SocketAddrV4 {
+        let mut addr = self.listen_addr();
+        if addr.ip().is_unspecified() {
+            addr.set_ip(loopback());
+        }
+        addr
+    }
+
+    /// 只有回环和 RFC 1918 私网可以省略二次确认。
+    pub fn needs_confirmation(&self) -> bool {
+        !self.gateway_bind.is_loopback()
+            && !self.gateway_bind.is_private()
+            && self.confirmed_bind != Some(self.listen_addr())
+    }
+
     /// 将独立网关的 WS 或 HTTP 地址归一为 HTTP 根地址，本机令牌只用于回环目标。
     fn gateway_endpoint(&self) -> Result<Option<(String, &str)>> {
         if self.gateway_url.is_empty() {
@@ -60,7 +103,7 @@ impl Settings {
             .map_err(|_| anyhow::anyhow!("独立网关地址无效"))?;
         ensure!(
             matches!(url.scheme(), "http" | "https" | "ws" | "wss")
-                && url.has_host()
+                && url.host_str().is_some_and(|host| !host.starts_with('['))
                 && url.port() != Some(0)
                 && matches!(url.path(), "/" | "/ws" | "/rpc")
                 && url.username().is_empty()
@@ -78,7 +121,7 @@ impl Settings {
             .map_err(|_| anyhow::anyhow!("独立网关协议无效"))?;
         let token = if self.gateway_token.is_empty() {
             ensure!(
-                matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
+                matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
                 "远端独立网关需要单独填写令牌"
             );
             &self.token
@@ -98,8 +141,15 @@ impl Settings {
         self.gateway_endpoint()?;
         ensure!(self.gateway_port != 0, "网关端口无效");
         ensure!(
-            self.token.len() >= 32 && self.token.bytes().all(|b| b.is_ascii_hexdigit()),
-            "网关令牌无效"
+            !self.needs_confirmation(),
+            "请在客户端确认独立网关监听地址和端口"
+        );
+        ensure!(
+            self.readonly_token != self.token
+                && [&self.token, &self.readonly_token]
+                    .into_iter()
+                    .all(|token| token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit())),
+            "控制令牌和只读令牌必须有效且不同"
         );
         Ok(())
     }
@@ -119,10 +169,32 @@ impl Settings {
                 Err(e) => return Err(e.error.into()),
             }
         }
-        let data = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
-        let saved: Self = serde_json::from_slice(&data).context("配置格式无效，原文件已保留")?;
+        let _lock = Self::config_lock(path)?;
+        let mut saved = Self::read_at(path)?;
+        if saved.readonly_token.is_empty() {
+            saved.readonly_token = new_token();
+            saved.prepare(path)?.persist(path)?;
+        }
         saved.validate()?;
         Ok(saved)
+    }
+
+    /// 仅解析，不在持有写锁时递归触发升级。
+    fn read_at(path: &Path) -> Result<Self> {
+        let data = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+        serde_json::from_slice(&data)
+            .context("配置格式无效，请检查网关 IPv4 地址和端口，原文件已保留")
+    }
+
+    /// Windows 替换文件时不能和读取交叠，读写在同一固定文件上串行。
+    fn config_lock(path: &Path) -> Result<fs::File> {
+        let file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// 在同一目录写入临时文件，网关不会读到写了一半的配置。
@@ -136,10 +208,19 @@ impl Settings {
         Ok(file)
     }
 
+    /// 保存前传入编辑时的配置版本。
+    pub fn save(&self, previous: &Self) -> Result<()> {
+        self.save_at(&config_path()?, previous)
+    }
+
     /// 校验成功后再原子替换配置。
-    pub fn save(&self) -> Result<()> {
-        let path = config_path()?;
-        self.prepare(&path)?.persist(path)?;
+    fn save_at(&self, path: &Path, previous: &Self) -> Result<()> {
+        let _lock = Self::config_lock(path)?;
+        ensure!(
+            Self::read_at(path)? == *previous,
+            "其他窗口已修改配置，请取消并重新打开设置"
+        );
+        self.prepare(path)?.persist(path)?;
         Ok(())
     }
 }
@@ -162,6 +243,129 @@ pub fn config_path() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只允许标准回环和私网免提示，其他地址必须确认到具体端口。
+    #[test]
+    fn listen_policy() {
+        let mut cfg = Settings::default();
+        for ip in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.168.0.1",
+        ] {
+            cfg.gateway_bind = ip.parse().unwrap();
+            assert!(cfg.validate().is_ok(), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "172.15.255.255",
+            "172.32.0.0",
+            "192.160.0.1",
+            "100.64.0.1",
+            "100.128.1.1",
+            "203.0.113.2",
+            "169.254.0.1",
+        ] {
+            cfg.gateway_bind = ip.parse().unwrap();
+            assert!(cfg.validate().is_err(), "{ip}");
+            cfg.confirmed_bind = Some(cfg.listen_addr());
+            assert!(cfg.validate().is_ok());
+            cfg.gateway_port += 1;
+            assert!(cfg.validate().is_err());
+        }
+        cfg.gateway_bind = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(cfg.local_addr().ip(), &Ipv4Addr::LOCALHOST);
+        cfg.gateway_bind = "10.1.2.3".parse().unwrap();
+        assert_eq!(cfg.local_addr(), cfg.listen_addr());
+    }
+
+    /// 手改配置也不能传入 IPv6，域名保持可用。
+    #[test]
+    fn reject_ipv6() {
+        for ip in [
+            "::",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "2001:db8::2",
+        ] {
+            let mut cfg = Settings::default();
+            let mut file = serde_json::to_value(&cfg).unwrap();
+            file["gateway_bind"] = ip.into();
+            assert!(serde_json::from_value::<Settings>(file).is_err(), "{ip}");
+            cfg.gateway_url = format!("ws://[{ip}]:27667/ws");
+            cfg.gateway_token = cfg.token.clone();
+            assert!(cfg.validate().is_err(), "{ip}");
+            cfg.gateway_url.clear();
+            cfg.webui_url = format!("http://[{ip}]");
+            assert!(cfg.validate().is_err(), "{ip}");
+        }
+    }
+
+    /// 旧文件补齐只读令牌一次，控制令牌保留；两类凭据不能相同。
+    #[test]
+    fn upgrades_legacy_tokens_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("readonly_token");
+        legacy.as_object_mut().unwrap().remove("gateway_bind");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let mut cfg = Settings::load_at(&path).unwrap();
+        assert_eq!(cfg.gateway_bind, Ipv4Addr::LOCALHOST);
+        assert_eq!(cfg.token, legacy["token"]);
+        assert_eq!(cfg.readonly_token.len(), 32);
+        assert_eq!(
+            cfg.readonly_token,
+            Settings::load_at(&path).unwrap().readonly_token
+        );
+        cfg.readonly_token = cfg.token.clone();
+        assert!(cfg.validate().is_err());
+    }
+
+    /// 桌面与网关同时升级同一份旧文件时只能签发一个只读令牌。
+    #[test]
+    fn concurrent_migration_uses_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("readonly_token");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Settings::load_at(&path).unwrap().readonly_token
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            let saved = Settings::load_at(&path).unwrap();
+            assert!(keys.iter().all(|key| key == &saved.readonly_token));
+        });
+    }
+
+    /// 旧窗口保存常规选项时不能复活已经撤销的令牌。
+    #[test]
+    fn stale_writer_cannot_restore_revoked_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = Settings::load_at(&path).unwrap();
+        let mut other = initial.clone();
+        other.token = new_token();
+        other.save_at(&path, &initial).unwrap();
+        let mut stale = initial.clone();
+        stale.always_on_top = true;
+        assert!(stale.save_at(&path, &initial).is_err());
+        assert!(Settings::load_at(&path).unwrap() == other);
+    }
 
     /// 旧版设置默认自动检测本机，手动地址不能借用本地密钥访问远端。
     #[test]
