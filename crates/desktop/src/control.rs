@@ -6,6 +6,7 @@ pub struct Panel {
     pub transport: Transport,
     pub error: Option<String>,
     pub pending: HashSet<String>,
+    pub read_only: bool,
 }
 
 impl Default for Panel {
@@ -16,6 +17,7 @@ impl Default for Panel {
             transport: Transport::Offline,
             error: None,
             pending: HashSet::new(),
+            read_only: false,
         }
     }
 }
@@ -23,6 +25,7 @@ impl Default for Panel {
 impl Panel {
     /// 离线时只保留实例名称，恢复连接后整体替换。
     pub fn receive(&mut self, transport: Transport, snapshot: Snapshot) {
+        self.read_only = snapshot.read_only;
         self.error = snapshot.error;
         if self.error.is_some() || transport == Transport::Offline {
             self.transport = Transport::Offline;
@@ -38,7 +41,7 @@ impl Panel {
 
     /// 计算当前配置可执行的主操作。
     pub fn action(&self, name: &str) -> Option<Action> {
-        if self.transport == Transport::Offline || self.pending.contains(name) {
+        if self.read_only || self.transport == Transport::Offline || self.pending.contains(name) {
             return None;
         }
         match self.instances.iter().find(|item| item.name == name)?.status {
@@ -70,6 +73,20 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只读快照照常显示任务，但主操作和右键重启均不可用。
+    #[test]
+    fn read_only_blocks_controls() {
+        let mut panel = Panel::default();
+        let mut data = snapshot(Status::Running);
+        data.read_only = true;
+        panel.receive(Transport::WebSocket, data);
+        assert_eq!(panel.instances[0].status, Status::Running);
+        assert_eq!(panel.action("daily"), None);
+        assert!(!panel.begin("daily", Action::Restart));
+        panel.receive(Transport::Http, snapshot(Status::Idle));
+        assert_eq!(panel.action("daily"), Some(Action::Start));
+    }
 
     /// 离线快照保留最后的列表，但禁止发出旧指令。
     #[test]
