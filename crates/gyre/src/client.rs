@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde_json::{Value, json};
 use std::{
+    net::Ipv4Addr,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
@@ -13,7 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{Error, Message, client::IntoClientRequest},
 };
 
@@ -31,6 +32,7 @@ pub enum Transport {
 #[derive(Clone)]
 pub struct Client {
     origin: String,
+    local_ip: Ipv4Addr,
     auth: Option<HeaderValue>,
     http: reqwest::Client,
 }
@@ -38,23 +40,28 @@ pub struct Client {
 impl Client {
     /// 连接同一配置文件指定的本机独立网关。
     pub fn new(settings: &Settings) -> Self {
-        Self::local(settings.gateway_port, &settings.token)
+        let addr = settings.local_addr();
+        Self::from_origin(format!("http://{addr}"), &settings.token, *addr.ip())
     }
 
     /// 本地端口也可以是系统分配给内置网关的临时端口。
     pub fn local(port: u16, token: &str) -> Self {
-        Self::from_origin(format!("http://127.0.0.1:{port}"), token)
+        Self::from_origin(
+            format!("http://127.0.0.1:{port}"),
+            token,
+            Ipv4Addr::LOCALHOST,
+        )
     }
 
     /// 使用独立于 WebUI 的地址和令牌连接用户配置的网关。
     pub fn custom(settings: &Settings) -> Result<Option<Self>> {
         Ok(settings
             .gateway_endpoint()?
-            .map(|(origin, token)| Self::from_origin(origin, token)))
+            .map(|(origin, token)| Self::from_origin(origin, token, Ipv4Addr::UNSPECIFIED)))
     }
 
     /// 关闭代理、重定向和 HTTP 自动重试，避免泄露凭据或重复写入。
-    fn from_origin(origin: String, token: &str) -> Self {
+    fn from_origin(origin: String, token: &str, local_ip: Ipv4Addr) -> Self {
         let auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .ok()
             .map(|mut value| {
@@ -62,13 +69,19 @@ impl Client {
                 value
             });
         let http = reqwest::Client::builder()
+            .local_address(std::net::IpAddr::V4(local_ip))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(TIMEOUT)
             .build()
             .expect("无法创建 HTTP 客户端");
-        Self { origin, auth, http }
+        Self {
+            origin,
+            local_ip,
+            auth,
+            http,
+        }
     }
 
     /// 订阅状态，接收端关闭时立即取消连接和重试。
@@ -195,8 +208,13 @@ impl Client {
             .into_client_request()
             .map_err(|_| anyhow!("网关地址无效"))?;
         upgrade.headers_mut().insert(AUTHORIZATION, auth.clone());
-        match timeout(Duration::from_secs(2), connect_async(upgrade)).await {
-            Ok(Ok((mut socket, _))) => {
+        match timeout(
+            Duration::from_secs(2),
+            alas_native::connect_ipv4(upgrade, None, self.local_ip),
+        )
+        .await
+        {
+            Ok(Ok(mut socket)) => {
                 let reply = timeout(TIMEOUT, async {
                     socket
                         .send(Message::Text(request.to_string().into()))
