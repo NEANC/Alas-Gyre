@@ -1,0 +1,21 @@
+[package]
+name = "gyre-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Alas-Gyre"
+path = "src/main.rs"
+
+[dependencies]
+gyre.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "crisp", "advanced", "image-without-codecs"] }
+open = "5"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.27"
+winreg = "0.56"
