@@ -12,30 +12,37 @@ use tokio_tungstenite::{
 
 /// 使用本地 WebSocket 逐帧验证原生请求和回调顺序。
 async fn serve(frames: Vec<Value>) -> (Alas, JoinHandle<()>) {
+    serve_sessions(vec![frames]).await
+}
+
+/// 每个 WebUI 连接独立校验回调，防止跨会话使用旧按钮。
+async fn serve_sessions(sessions: Vec<Vec<Value>>) -> (Alas, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let client = Alas::new(&base, "secret").unwrap();
     let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut ws = accept_hdr_async(stream, |request: &Request, response: Response| {
-            assert_eq!(request.uri(), "/?app=index&session=NEW");
-            assert_eq!(request.headers()["Origin"], base);
-            Ok(response)
-        })
-        .await
-        .unwrap();
-        for frame in frames {
-            if frame.get("event").is_some() {
-                let message = ws.next().await.unwrap().unwrap();
-                assert_eq!(
-                    serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap(),
-                    frame
-                );
-            } else {
-                ws.send(Message::text(frame.to_string())).await.unwrap();
+        for frames in sessions {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_hdr_async(stream, |request: &Request, response: Response| {
+                assert_eq!(request.uri(), "/?app=index&session=NEW");
+                assert_eq!(request.headers()["Origin"], base);
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            for frame in frames {
+                if frame.get("event").is_some() {
+                    let message = ws.next().await.unwrap().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(message.to_text().unwrap()).unwrap(),
+                        frame
+                    );
+                } else {
+                    ws.send(Message::text(frame.to_string())).await.unwrap();
+                }
             }
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
         }
-        assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
     });
     (client, server)
 }
@@ -92,7 +99,36 @@ async fn discover_exact_login() {
     ];
     frames.extend(catalog());
     let (client, server) = serve(frames).await;
-    assert_eq!(client.discover().await.unwrap(), ["alpha", "乙"]);
+    assert_eq!(
+        client.open().await.unwrap().catalog().await.unwrap(),
+        [
+            ("alpha".into(), "first".into()),
+            ("乙".into(), "second".into())
+        ]
+    );
+    server.await.unwrap();
+}
+
+/// 首个实例复用目录连接，第二个实例必须使用新连接下重新获取的回调。
+#[tokio::test]
+async fn scan_preserves_order_and_uses_each_sessions_own_buttons() {
+    let mut first = catalog();
+    first.extend([
+        callback("first"),
+        json!({"command":"run_script","spec":{"code":"localStorage.setItem(key, value)","args":{"key":"aside","value":"alpha"}}}),
+        header("secondary"),
+        button("scheduler_btn", "start", "on", "启动"),
+    ]);
+    let mut second = catalog();
+    second[1] = button("alas-instance-1", "new-id", "aside", "乙");
+    second.extend([callback("new-id"), json!({"command":"close_session"})]);
+    let (client, server) = serve_sessions(vec![first, second]).await;
+    let results = client.scan().await.unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].name, "alpha");
+    assert_eq!(results[0].status, Status::Idle);
+    assert_eq!(results[1].name, "乙");
+    assert_eq!(results[1].status, Status::Unknown);
     server.await.unwrap();
 }
 
@@ -244,7 +280,7 @@ async fn no_password_resubmission() {
             final_frame,
         ])
         .await;
-        let error = client.discover().await.unwrap_err().to_string();
+        let error = client.scan().await.unwrap_err().to_string();
         assert!(!error.contains("secret"));
         server.await.unwrap();
     }
@@ -396,6 +432,12 @@ async fn ignore_unrelated_payload_shapes() {
     ];
     frames.extend(catalog());
     let (client, server) = serve(frames).await;
-    assert_eq!(client.discover().await.unwrap(), ["alpha", "乙"]);
+    assert_eq!(
+        client.open().await.unwrap().catalog().await.unwrap(),
+        [
+            ("alpha".into(), "first".into()),
+            ("乙".into(), "second".into())
+        ]
+    );
     server.await.unwrap();
 }

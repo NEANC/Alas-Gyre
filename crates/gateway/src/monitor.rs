@@ -1,7 +1,6 @@
 use alas_native::Alas;
 use anyhow::{Result, ensure};
-use futures_util::{StreamExt, stream};
-use gyre::{Action, Instance, Settings, Snapshot, Status};
+use gyre::{Action, Instance, Settings, Snapshot};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, watch},
@@ -69,7 +68,7 @@ impl Hub {
             tokio::select! {
                 biased;
                 _ = self.refresh.notified() => {}
-                result = timeout(Duration::from_secs(10), source.scan()) => {
+                result = timeout(Duration::from_secs(10), source.api.scan()) => {
                     let snapshot = match result {
                         Ok(Ok(instances)) => Snapshot { instances, error: None },
                         Ok(Err(e)) => Snapshot { error: Some(e.to_string()), ..Default::default() },
@@ -137,23 +136,5 @@ impl Published {
             },
             source: None,
         }
-    }
-}
-
-impl Source {
-    /// 限制原生会话并发，单个实例失败时不把其他实例标记为空闲。
-    async fn scan(&self) -> Result<Vec<Instance>> {
-        let names = self.api.discover().await?;
-        Ok(stream::iter(names)
-            .map(|name| async move {
-                self.api.status(&name).await.unwrap_or(Instance {
-                    name,
-                    status: Status::Unknown,
-                    task: None,
-                })
-            })
-            .buffered(3)
-            .collect()
-            .await)
     }
 }

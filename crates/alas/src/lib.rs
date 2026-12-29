@@ -1,6 +1,6 @@
 mod protocol;
 use anyhow::{Result, bail, ensure};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use protocol::{ASIDE, Frame, HEADER, RUNNING, SWITCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,22 +76,32 @@ impl Alas {
         })
     }
 
-    /// 读取本次会话发布的实例列表。
-    pub async fn discover(&self) -> Result<Vec<String>> {
+    /// 复用目录会话读取首个实例，其余实例只能使用各自会话中的按钮。
+    pub async fn scan(&self) -> Result<Vec<Instance>> {
         let mut session = self.open().await?;
-        Ok(session
-            .catalog()
-            .await?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect())
+        let entries = session.catalog().await?;
+        let mut first = Some(session);
+        let reads = entries.into_iter().map(|(name, id)| {
+            let current = first.take();
+            async move {
+                let result = match current {
+                    Some(session) => session.status(&name, &id).await,
+                    None => self.status(&name).await,
+                };
+                result.unwrap_or(Instance {
+                    name,
+                    status: Status::Unknown,
+                    task: None,
+                })
+            }
+        });
+        Ok(stream::iter(reads).buffered(3).collect().await)
     }
 
     /// 进入目标实例并等待调度器和任务信息。
     pub async fn status(&self, name: &str) -> Result<Instance> {
-        let mut session = self.select(name).await?;
-        let (instance, _) = session.snapshot(true).await?;
-        Ok(instance)
+        let (session, id) = self.lookup(name).await?;
+        session.status(name, &id).await
     }
 
     /// 每次控制使用独立会话，串行执行同一客户端的写操作。
@@ -100,7 +110,8 @@ impl Alas {
             .writer
             .try_lock()
             .map_err(|_| anyhow::anyhow!("ALAS 正在执行其他操作"))?;
-        let mut session = self.select(name).await?;
+        let (mut session, id) = self.lookup(name).await?;
+        session.select(name, &id).await?;
         let (mut instance, mut callback) = session.snapshot(false).await?;
         let steps = match (instance.status, action) {
             (Status::Error, Action::Stop) => return Ok(instance),
@@ -155,8 +166,8 @@ impl Alas {
         })
     }
 
-    /// 按名称使用当前连接的侧栏回调，等待同名选择确认。
-    async fn select(&self, name: &str) -> Result<Session<'_>> {
+    /// 回调 ID 只在发布它的会话内有效。
+    async fn lookup(&self, name: &str) -> Result<(Session<'_>, String)> {
         let mut session = self.open().await?;
         let (_, callback) = session
             .catalog()
@@ -164,24 +175,35 @@ impl Alas {
             .into_iter()
             .find(|(label, _)| label == name)
             .ok_or_else(|| anyhow::anyhow!("找不到 ALAS 实例"))?;
-        session.send("callback", &callback, json!(0)).await?;
+        Ok((session, callback))
+    }
+}
+
+impl Session<'_> {
+    /// 在已经读取过目录的会话中查询实例状态。
+    async fn status(mut self, name: &str, id: &str) -> Result<Instance> {
+        self.select(name, id).await?;
+        Ok(self.snapshot(true).await?.0)
+    }
+
+    /// 点击本次连接的侧栏按钮，等待同名选择确认。
+    async fn select(&mut self, name: &str, callback: &str) -> Result<()> {
+        self.send("callback", callback, json!(0)).await?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        while session.selected.is_none() {
-            let frame = session.next(deadline).await?;
+        while self.selected.is_none() {
+            let frame = self.next(deadline).await?;
             if frame.command == "run_script"
                 && frame.spec.code == "localStorage.setItem(key, value)"
                 && !frame.spec.eval
                 && frame.spec.args.key == "aside"
             {
                 ensure!(frame.spec.args.value == name, "ALAS 实例选择不匹配");
-                session.selected = Some(name.into());
+                self.selected = Some(name.into());
             }
         }
-        Ok(session)
+        Ok(())
     }
-}
 
-impl Session<'_> {
     /// 发送当前会话内的 PyWebIO 事件。
     async fn send(&mut self, event: &str, id: &str, data: Value) -> Result<()> {
         ensure!(!id.is_empty(), "ALAS 事件标识缺失");

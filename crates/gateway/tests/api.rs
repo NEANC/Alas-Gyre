@@ -6,7 +6,14 @@ use axum::{
 };
 use gyre::{Client, Settings, Status, Transport};
 use serde_json::{Value, json};
-use std::{process::Stdio, time::Duration};
+use std::{
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     net::TcpListener,
     process::Command,
@@ -63,10 +70,15 @@ async fn gateway_roundtrip() {
             .port(),
         ..Default::default()
     };
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let counter = sessions.clone();
     tokio::spawn(async move {
         let router = Router::new().route(
             "/",
-            get(|ws: WebSocketUpgrade| async move { ws.on_upgrade(webui) }),
+            get(move |ws: WebSocketUpgrade| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async move { ws.on_upgrade(webui) }
+            }),
         );
         axum::serve(source, router).await.unwrap();
     });
@@ -106,6 +118,11 @@ async fn gateway_roundtrip() {
     })
     .await
     .unwrap();
+    assert_eq!(
+        sessions.load(Ordering::Relaxed),
+        1,
+        "首次发现应复用原生会话"
+    );
     client.health().await.unwrap();
     for (method, expected) in [("instances.status", "idle"), ("instances.start", "running")] {
         let reply: Value = post()
