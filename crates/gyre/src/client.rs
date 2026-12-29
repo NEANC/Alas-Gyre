@@ -1,0 +1,254 @@
+use crate::{Action, Instance, Settings, Snapshot};
+use anyhow::{Result, anyhow, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
+use serde_json::{Value, json};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::mpsc,
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest},
+};
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const TIMEOUT: Duration = Duration::from_secs(12);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transport {
+    WebSocket,
+    Http,
+    Offline,
+}
+
+#[derive(Clone)]
+pub struct Client {
+    address: String,
+    auth: Option<HeaderValue>,
+    http: reqwest::Client,
+}
+
+impl Client {
+    /// 仅连接本地网关，关闭代理、重定向和 HTTP 自动重试。
+    pub fn new(settings: &Settings) -> Self {
+        let auth = HeaderValue::from_str(&format!("Bearer {}", settings.token))
+            .ok()
+            .map(|mut value| {
+                value.set_sensitive(true);
+                value
+            });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(TIMEOUT)
+            .build()
+            .expect("无法创建本地 HTTP 客户端");
+        Self {
+            address: format!("127.0.0.1:{}", settings.gateway_port),
+            auth,
+            http,
+        }
+    }
+
+    /// 订阅状态，接收端关闭时立即取消连接和重试。
+    pub fn watch(&self) -> mpsc::Receiver<(Transport, Snapshot)> {
+        let (tx, rx) = mpsc::channel(8);
+        let client = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = tx.closed() => {}
+                _ = async {
+                    loop {
+                        if let Err(error) = client.updates(&tx).await {
+                            let offline = Snapshot {
+                                error: Some(error.to_string()),
+                                ..Default::default()
+                            };
+                            let _ = tx.send((Transport::Offline, offline)).await;
+                        }
+                        sleep(Duration::from_secs(3)).await;
+                    }
+                } => {}
+            }
+        });
+        rx
+    }
+
+    /// 读取首个快照和后续推送，断线时立即通过 HTTP 刷新。
+    async fn updates(&self, tx: &mpsc::Sender<(Transport, Snapshot)>) -> Result<()> {
+        let request = request("instances.list", json!({}));
+        let (socket, result) = self.call(&request).await?;
+        if let Some(mut socket) = socket {
+            self.publish(tx, Transport::WebSocket, result).await?;
+            while let Some(text) = timeout(TIMEOUT, receive(&mut socket)).await.ok().flatten() {
+                let mut message: Value =
+                    serde_json::from_str(&text).map_err(|_| anyhow!("网关推送无效"))?;
+                ensure!(
+                    message["jsonrpc"] == "2.0" && message["method"] == "instances.changed",
+                    "网关推送无效"
+                );
+                self.publish(tx, Transport::WebSocket, message["params"].take())
+                    .await?;
+            }
+            let result = self.http(&request).await?;
+            self.publish(tx, Transport::Http, result).await
+        } else {
+            self.publish(tx, Transport::Http, result).await
+        }
+    }
+
+    /// 保留上游离线状态，并清理错误中的网关令牌。
+    async fn publish(
+        &self,
+        tx: &mpsc::Sender<(Transport, Snapshot)>,
+        transport: Transport,
+        value: Value,
+    ) -> Result<()> {
+        let mut snapshot: Snapshot =
+            serde_json::from_value(value).map_err(|_| anyhow!("网关快照无效"))?;
+        if let Some(error) = &mut snapshot.error {
+            *error = self.redact(error);
+        }
+        tx.send((transport, snapshot))
+            .await
+            .map_err(|_| anyhow!("状态接收已关闭"))
+    }
+
+    /// 控制指定实例，校验网关回读的目标。
+    pub async fn control(&self, name: &str, action: Action) -> Result<Instance> {
+        let method = match action {
+            Action::Start => "instances.start",
+            Action::Stop => "instances.stop",
+            Action::Restart => "instances.restart",
+        };
+        let (_, result) = self.call(&request(method, json!({"name": name}))).await?;
+        let instance: Instance =
+            serde_json::from_value(result).map_err(|_| anyhow!("控制结果无效"))?;
+        ensure!(instance.name == name, "控制结果与目标不符");
+        Ok(instance)
+    }
+
+    /// 检查网关和上游是否可用。
+    pub async fn health(&self) -> Result<()> {
+        let (_, result) = self.call(&request("system.health", json!({}))).await?;
+        if result["online"] != true {
+            bail!(
+                "{}",
+                self.redact(result["error"].as_str().unwrap_or("上游离线"))
+            );
+        }
+        Ok(())
+    }
+
+    /// 握手失败时可回退 HTTP，开始写入后仅允许重试读取。
+    async fn call(&self, request: &Value) -> Result<(Option<Socket>, Value)> {
+        let auth = self.auth.as_ref().ok_or_else(|| anyhow!("网关令牌无效"))?;
+        let mut upgrade = format!("ws://{}/ws", self.address)
+            .into_client_request()
+            .map_err(|_| anyhow!("网关地址无效"))?;
+        upgrade.headers_mut().insert(AUTHORIZATION, auth.clone());
+        match timeout(Duration::from_secs(2), connect_async(upgrade)).await {
+            Ok(Ok((mut socket, _))) => {
+                let reply = timeout(TIMEOUT, async {
+                    socket
+                        .send(Message::Text(request.to_string().into()))
+                        .await
+                        .ok()?;
+                    receive(&mut socket).await
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(text) = reply {
+                    let response =
+                        serde_json::from_str(&text).map_err(|_| anyhow!("网关响应无效"))?;
+                    return Ok((Some(socket), self.result(request, response)?));
+                }
+                if !matches!(
+                    request["method"].as_str(),
+                    Some("instances.list" | "system.health")
+                ) {
+                    bail!("控制结果未知，请刷新状态");
+                }
+            }
+            Ok(Err(Error::Http(response))) if matches!(response.status().as_u16(), 401 | 403) => {
+                bail!("网关鉴权失败");
+            }
+            _ => {}
+        }
+        Ok((None, self.http(request).await?))
+    }
+
+    /// 通过 HTTP 调用同一网关方法。
+    async fn http(&self, request: &Value) -> Result<Value> {
+        let auth = self.auth.as_ref().ok_or_else(|| anyhow!("网关令牌无效"))?;
+        let response = self
+            .http
+            .post(format!("http://{}/rpc", self.address))
+            .header(AUTHORIZATION, auth.clone())
+            .json(request)
+            .send()
+            .await
+            .map_err(|_| anyhow!("网关请求失败"))?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            bail!("网关鉴权失败");
+        }
+        ensure!(response.status().is_success(), "网关请求失败");
+        let value = response.json().await.map_err(|_| anyhow!("网关响应无效"))?;
+        self.result(request, value)
+    }
+
+    /// 两种传输均要求版本和请求 ID 匹配，业务错误直接返回。
+    fn result(&self, request: &Value, mut response: Value) -> Result<Value> {
+        ensure!(
+            response["jsonrpc"] == "2.0" && response["id"] == request["id"],
+            "网关响应不匹配"
+        );
+        if let Some(error) = response.get("error") {
+            bail!(
+                "{}",
+                self.redact(error["message"].as_str().unwrap_or("网关操作失败"))
+            );
+        }
+        ensure!(response.get("result").is_some(), "网关响应无效");
+        Ok(response["result"].take())
+    }
+
+    /// 避免网关错误原样回显凭据。
+    fn redact(&self, message: &str) -> String {
+        let token = self
+            .auth
+            .as_ref()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "));
+        match token {
+            Some(token) if !token.is_empty() => message.replace(token, "[已隐藏]"),
+            _ => message.to_owned(),
+        }
+    }
+}
+
+/// 为每次调用分配数字 ID。
+fn request(method: &str, params: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": NEXT_ID.fetch_add(1, Ordering::Relaxed), "method": method, "params": params})
+}
+
+/// 跳过心跳，直到收到文本消息或连接关闭。
+async fn receive(socket: &mut Socket) -> Option<String> {
+    while let Some(Ok(message)) = socket.next().await {
+        match message {
+            Message::Text(text) => return Some(text.to_string()),
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    None
+}

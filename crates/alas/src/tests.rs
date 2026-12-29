@@ -205,6 +205,7 @@ async fn idempotent_controls() {
 fn invalid_addresses_rejected() {
     for url in [
         "ws://host",
+        "http://host:0",
         "https://user:password@host",
         "http://host/app",
         "http://host/?x=1",

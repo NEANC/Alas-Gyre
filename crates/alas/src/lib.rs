@@ -57,6 +57,8 @@ impl Alas {
         let url = Url::parse(base).map_err(|_| anyhow::anyhow!("ALAS 地址无效"))?;
         ensure!(
             matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.port() != Some(0)
                 && url.path() == "/"
                 && url.username().is_empty()
                 && url.password().is_none()
