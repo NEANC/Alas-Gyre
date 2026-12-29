@@ -95,6 +95,10 @@ impl App {
         let palette = self.theme.palette();
         let title = if self.draft.is_some() {
             "设置"
+        } else if self.compact {
+            self.connection
+                .as_ref()
+                .map_or("连接中", |c| c.route.label())
         } else {
             "Alas-Gyre"
         };
@@ -181,12 +185,15 @@ impl App {
             ..palette.text
         };
         let (label, tint) = match self.panel.transport {
-            Transport::WebSocket => ("实时连接", palette.success),
-            Transport::Http => ("HTTP 轮询 · 实时连接中断", palette.warning),
-            Transport::Offline if self.panel.error.is_some() => {
-                ("连接中断 · 正在重连", palette.danger)
-            }
-            Transport::Offline => ("正在连接 ALAS", muted),
+            Transport::WebSocket => ("WS 实时连接", palette.success),
+            Transport::Http => ("HTTP 轮询", palette.warning),
+            Transport::Offline if self.panel.error.is_some() => ("正在重连", palette.danger),
+            Transport::Offline => ("连接中", muted),
+        };
+        let label = match &self.connection {
+            Some(gateway) if !self.compact => format!("{} · {label}", gateway.route.label()),
+            None => "正在检测网关".to_owned(),
+            _ => label.to_owned(),
         };
         let mut status =
             row![text(label).color(tint).size(13), space().width(Fill)].align_y(Center);
@@ -249,7 +256,7 @@ impl App {
             _ if self.panel.pending.contains(name) => ("处理中", muted, None),
             _ => ("不可用", muted, None),
         };
-        let command = command.map(|action| Message::Control(name.clone(), action));
+        let command = command.map(|action| Message::Control(self.generation, name.clone(), action));
         let mut details = column![
             row![
                 line(name, 15, palette.text),
@@ -339,6 +346,19 @@ impl App {
                 .on_input(Message::Password)
                 .size(14)
                 .padding(10),
+            text("独立网关地址（留空自动检测本机）")
+                .size(13)
+                .color(muted),
+            text_input("https://gateway.example.com", &draft.gateway_url)
+                .on_input(Message::GatewayUrl)
+                .size(14)
+                .padding(10),
+            text("独立网关令牌").size(13).color(muted),
+            text_input("本机可留空，远端必填", &draft.gateway_token)
+                .secure(true)
+                .on_input(Message::GatewayToken)
+                .size(14)
+                .padding(10),
         ]
         .spacing(8);
         #[cfg(windows)]
@@ -364,12 +384,20 @@ impl App {
                 .text_size(14)
                 .on_toggle(Message::AlwaysOnTop),
         );
+        if let Some(warning) = &self.gateway_warning {
+            form = form.push(text(warning).size(12).color(palette.warning));
+        }
+        let current = match &self.connection {
+            Some(link) => match link.embedded_port {
+                Some(port) => format!("内置网关  {port}  ·  本机检测端口  {}", draft.gateway_port),
+                None => format!("当前连接  {}", link.route.label()),
+            },
+            None => format!("检测本机独立网关  {}", draft.gateway_port),
+        };
         let save = self.panel.pending.is_empty().then_some(Message::Save);
         column![
             scrollable(form).height(Fill),
-            text(format!("本地网关端口  {}", draft.gateway_port))
-                .size(12)
-                .color(muted),
+            text(current).size(12).color(muted),
             row![
                 button_for("取消", Some(Message::Cancel), None),
                 button_for(

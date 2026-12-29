@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 gyre.workspace = true
+gyre-gateway = { path = "../gateway" }
 anyhow.workspace = true
 tokio.workspace = true
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "x11", "crisp", "advanced", "image-without-codecs"] }

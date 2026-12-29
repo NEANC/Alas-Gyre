@@ -1,20 +1,25 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod control;
+mod gateway;
 mod platform;
 mod view;
 
 use control::Panel;
-use gyre::{Action, Client, Instance, Settings, Snapshot, Transport};
-use iced::{Font, Size, Subscription, Task, Theme, futures::stream, system, theme, window};
+use gateway::{Connection, Route};
+use gyre::{Action, Instance, Settings, Snapshot, Transport};
+use iced::{Font, Size, Subscription, Task, Theme, system, theme, window};
 use std::time::Duration;
 
 const MAIN: Size = Size::new(358.0, 432.0);
+const SETTINGS: Size = Size::new(358.0, 548.0);
 
 struct App {
     settings: Settings,
     draft: Option<Settings>,
-    client: Client,
+    connection: Option<Connection>,
+    generation: u64,
+    gateway_warning: Option<String>,
     panel: Panel,
     compact: bool,
     window: Option<window::Id>,
@@ -28,9 +33,11 @@ struct App {
 enum Message {
     Opened(window::Id),
     Theme(theme::Mode),
-    Snapshot(Transport, Snapshot),
-    Control(String, Action),
-    Finished(String, Result<Instance, String>),
+    Detected(u64, Route, Option<String>),
+    GatewayStopped(u64, String),
+    Snapshot(u64, Transport, Snapshot),
+    Control(u64, String, Action),
+    Finished(u64, String, Result<Instance, String>),
     Menu(String),
     Dismiss,
     ClearMenu,
@@ -39,6 +46,8 @@ enum Message {
     Settings,
     Url(String),
     Password(String),
+    GatewayUrl(String),
+    GatewayToken(String),
     Autostart(bool),
     CloseToTray(bool),
     AlwaysOnTop(bool),
@@ -52,22 +61,19 @@ enum Message {
     Quit,
 }
 
-/// 启动本地网关并持有子进程，直到桌面窗口退出。
+/// 桌面程序可单独启动，网关由应用的异步任务管理。
 fn main() -> anyhow::Result<()> {
     let first_run = !gyre::config_path()?.exists();
     let settings = Settings::load()?;
-    let gateway = gyre::ensure_gateway(&settings);
-    let notice = gateway.as_ref().err().map(|e| format!("网关启动失败：{e}"));
-    let _child = gateway.ok().flatten();
 
     iced::application(
-        move || App::boot(settings.clone(), first_run, notice.clone()),
+        move || App::boot(settings.clone(), first_run),
         App::update,
         App::view,
     )
     .title("Alas-Gyre")
     .window(window::Settings {
-        size: MAIN,
+        size: if first_run { SETTINGS } else { MAIN },
         position: window::Position::Centered,
         decorations: false,
         resizable: false,
@@ -88,14 +94,16 @@ fn main() -> anyhow::Result<()> {
 
 impl App {
     /// 首次启动显示设置，同时订阅网关状态。
-    fn boot(settings: Settings, first_run: bool, notice: Option<String>) -> (Self, Task<Message>) {
-        let client = Client::new(&settings);
+    fn boot(settings: Settings, first_run: bool) -> (Self, Task<Message>) {
+        let check = gateway::check(settings.clone(), 0, false);
         let tray = platform::tray();
-        let notice = notice.or_else(|| tray.as_ref().err().map(|e| format!("托盘不可用：{e}")));
+        let notice = tray.as_ref().err().map(|e| format!("托盘不可用：{e}"));
         let app = Self {
             draft: first_run.then(|| settings.clone()),
             settings,
-            client: client.clone(),
+            connection: None,
+            generation: 0,
+            gateway_warning: None,
             panel: Panel::default(),
             compact: false,
             window: None,
@@ -104,21 +112,40 @@ impl App {
             menu: None,
             notice,
         };
-        let updates = stream::unfold(None, move |receiver| {
-            let client = client.clone();
-            async move {
-                let mut receiver = receiver.unwrap_or_else(|| client.watch());
-                let (transport, snapshot) = receiver.recv().await?;
-                Some((Message::Snapshot(transport, snapshot), Some(receiver)))
-            }
-        });
         (
             app,
-            Task::batch([
-                Task::run(updates, |event| event),
-                system::theme().map(Message::Theme),
-            ]),
+            Task::batch([check, system::theme().map(Message::Theme)]),
         )
+    }
+
+    /// 撤销旧连接及其操作入口，迟到的快照不能覆盖新实例。
+    fn disconnect(&mut self) {
+        self.generation += 1;
+        self.connection = None;
+        self.panel = Panel::default();
+        self.menu = None;
+        self.gateway_warning = None;
+    }
+
+    /// 控制未结束时留在原网关，下一轮探测再决定是否切换。
+    fn select_gateway(&mut self, route: Route, warning: Option<String>) -> Task<Message> {
+        let mut open = Task::none();
+        if self.panel.pending.is_empty() && self.connection.as_ref().map(|c| c.route) != Some(route)
+        {
+            self.disconnect();
+            match Connection::open(&self.settings, route, self.generation) {
+                Ok((connection, task)) => {
+                    self.connection = Some(connection);
+                    open = Task::batch([task, self.layout(false)]);
+                }
+                Err(error) => self.notice = Some(format!("网关连接失败：{error}")),
+            }
+        }
+        self.gateway_warning = warning;
+        Task::batch([
+            open,
+            gateway::check(self.settings.clone(), self.generation, true),
+        ])
     }
 
     /// 接收窗口、系统主题及托盘事件。
@@ -150,6 +177,8 @@ impl App {
         };
         let size = if self.compact {
             self.compact_size()
+        } else if self.draft.is_some() {
+            SETTINGS
         } else {
             MAIN
         };
@@ -175,6 +204,11 @@ impl App {
             return Ok(());
         };
         draft.webui_url = draft.webui_url.trim().to_owned();
+        draft.gateway_url = draft.gateway_url.trim().to_owned();
+        draft.gateway_token = draft.gateway_token.trim().to_owned();
+        if draft.gateway_url.is_empty() {
+            draft.gateway_token.clear();
+        }
         draft.validate()?;
         let startup_changed = draft.autostart != self.settings.autostart;
         if startup_changed {
@@ -186,10 +220,14 @@ impl App {
             }
             return Err(error);
         }
-        if draft.webui_url != self.settings.webui_url || draft.password != self.settings.password {
-            self.panel = Panel::default();
-        }
+        let changed = draft.webui_url != self.settings.webui_url
+            || draft.password != self.settings.password
+            || draft.gateway_url != self.settings.gateway_url
+            || draft.gateway_token != self.settings.gateway_token;
         self.settings = draft.clone();
+        if changed {
+            self.disconnect();
+        }
         self.draft = None;
         self.notice = None;
         Ok(())
@@ -199,7 +237,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         if !matches!(
             message,
-            Message::Menu(_) | Message::Snapshot(..) | Message::Theme(_)
+            Message::Menu(_) | Message::Snapshot(..) | Message::Detected(..) | Message::Theme(_)
         ) {
             self.menu = None;
         }
@@ -209,7 +247,22 @@ impl App {
                 return self.layout(false);
             }
             Message::Theme(mode) => self.theme = view::theme(mode),
-            Message::Snapshot(transport, snapshot) => {
+            Message::Detected(generation, route, warning) => {
+                if generation == self.generation {
+                    return self.select_gateway(route, warning);
+                }
+            }
+            Message::GatewayStopped(generation, error) => {
+                if generation == self.generation {
+                    self.disconnect();
+                    self.notice = Some(format!("内置网关停止：{error}"));
+                    return gateway::check(self.settings.clone(), self.generation, true);
+                }
+            }
+            Message::Snapshot(generation, transport, snapshot) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
                 let size = self.compact_size();
                 self.panel.receive(transport, snapshot);
                 if self.compact && size != self.compact_size() {
@@ -221,10 +274,13 @@ impl App {
             }
             Message::Dismiss => self.notice = None,
             Message::ClearMenu => self.menu = None,
-            Message::Control(name, action) => {
-                if self.panel.begin(&name, action) {
+            Message::Control(generation, name, action) => {
+                if generation == self.generation
+                    && let Some(connection) = &self.connection
+                    && self.panel.begin(&name, action)
+                {
                     self.notice = None;
-                    let client = self.client.clone();
+                    let client = connection.client.clone();
                     return Task::perform(
                         async move {
                             let result = client
@@ -233,13 +289,16 @@ impl App {
                                 .map_err(|e| e.to_string());
                             // 双击时，第二次按下仍应落在禁用的按钮上。
                             tokio::time::sleep(Duration::from_millis(400)).await;
-                            Message::Finished(name, result)
+                            Message::Finished(generation, name, result)
                         },
                         |message| message,
                     );
                 }
             }
-            Message::Finished(name, result) => {
+            Message::Finished(generation, name, result) => {
+                if generation != self.generation {
+                    return Task::none();
+                }
                 self.panel.finish(&name, result.as_ref().ok().cloned());
                 if let Err(error) = result {
                     self.notice = Some(format!("{name} 操作失败：{error}"));
@@ -263,14 +322,22 @@ impl App {
             Message::Settings => {
                 self.notice = None;
                 self.draft = Some(self.settings.clone());
+                return self.layout(false);
             }
             Message::Cancel => {
                 self.draft = None;
                 self.notice = None;
+                return self.layout(false);
             }
             Message::Save if self.panel.pending.is_empty() => {
+                let generation = self.generation;
                 if let Err(error) = self.save() {
                     self.notice = Some(format!("保存失败：{error}"));
+                } else if generation != self.generation {
+                    return Task::batch([
+                        self.layout(false),
+                        gateway::check(self.settings.clone(), self.generation, false),
+                    ]);
                 } else {
                     return self.layout(false);
                 }
@@ -284,6 +351,16 @@ impl App {
             Message::Password(password) => {
                 if let Some(draft) = &mut self.draft {
                     draft.password = password;
+                }
+            }
+            Message::GatewayUrl(url) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.gateway_url = url;
+                }
+            }
+            Message::GatewayToken(token) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.gateway_token = token;
                 }
             }
             Message::Autostart(enabled) => {
@@ -324,5 +401,72 @@ impl App {
             Message::Close | Message::Quit => return iced::exit(),
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gyre::Status;
+
+    /// 切换等待在途操作完成，旧网关中的同名实例和按键不能影响当前连接。
+    #[test]
+    fn gateway_switch_discards_stale_messages() {
+        let mut app = App {
+            settings: Settings {
+                gateway_url: "http://127.0.0.1:30333".into(),
+                ..Default::default()
+            },
+            draft: None,
+            connection: None,
+            generation: 0,
+            gateway_warning: None,
+            panel: Panel::default(),
+            compact: false,
+            window: None,
+            tray: None,
+            theme: Theme::Dark,
+            menu: None,
+            notice: None,
+        };
+        let _initial = app.select_gateway(Route::Local, None);
+        let old = app.generation;
+        let snapshot = |status| Snapshot {
+            instances: vec![Instance {
+                name: "demo".into(),
+                status,
+                task: None,
+            }],
+            error: None,
+        };
+        let _ = app.update(Message::Snapshot(
+            old,
+            Transport::WebSocket,
+            snapshot(Status::Idle),
+        ));
+        assert!(app.panel.begin("demo", Action::Start));
+        let _ = app.update(Message::Detected(old, Route::Custom, None));
+        assert_eq!(app.generation, old);
+        let _ = app.update(Message::Finished(
+            old,
+            "demo".into(),
+            Ok(snapshot(Status::Running).instances.pop().unwrap()),
+        ));
+        let _new = app.update(Message::Detected(old, Route::Custom, None));
+        assert_eq!(app.connection.as_ref().unwrap().route, Route::Custom);
+        assert!(app.panel.instances.is_empty());
+        let _ = app.update(Message::Snapshot(
+            app.generation,
+            Transport::Http,
+            snapshot(Status::Idle),
+        ));
+        let _ = app.update(Message::Snapshot(
+            old,
+            Transport::WebSocket,
+            snapshot(Status::Running),
+        ));
+        let _ = app.update(Message::Control(old, "demo".into(), Action::Start));
+        assert_eq!(app.panel.action("demo"), Some(Action::Start));
+        assert!(app.panel.pending.is_empty());
     }
 }

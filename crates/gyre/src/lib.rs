@@ -4,10 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::ErrorKind,
-    net::TcpStream,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    time::Duration,
 };
 use tempfile::NamedTempFile;
 
@@ -160,28 +157,6 @@ pub fn config_path() -> Result<PathBuf> {
         .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .context("缺少用户配置目录")?;
     Ok(dir.join("Alas-Gyre").join("settings.json"))
-}
-
-/// 复用独立网关，否则用标准输入管道将子网关的寿命绑定到桌面进程。
-pub fn ensure_gateway(settings: &Settings) -> Result<Option<Child>> {
-    let addr = ([127, 0, 0, 1], settings.gateway_port).into();
-    if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-        return Ok(None);
-    }
-    let exe =
-        env::current_exe()?.with_file_name(format!("gyre-gateway{}", env::consts::EXE_SUFFIX));
-    let mut cmd = Command::new(&exe);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let child = cmd
-        .arg("--desktop")
-        .stdin(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("无法启动 {}", exe.display()))?;
-    Ok(Some(child))
 }
 
 #[cfg(test)]

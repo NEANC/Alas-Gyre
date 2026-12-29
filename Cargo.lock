@@ -1189,6 +1189,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "gyre",
+ "gyre-gateway",
  "iced",
  "image",
  "open",
