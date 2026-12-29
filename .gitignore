@@ -34,3 +34,6 @@ gyre_runtime/
 *.pid
 input*.txt
 /mock_server.py
+
+/target/
+docs/superpowers/
