@@ -24,16 +24,20 @@ jobs:
       - name: Package desktop and gateway
         shell: pwsh
         run: |
-          $zip = 'target/release/Alas-Gyre-Windows-x64.zip'
+          $desktop = 'target/release/Alas-Gyre-Windows-x64.zip'
+          $gateway = 'target/release/Alas-Gyre-Gateway-Windows-x64.zip'
           New-Item -ItemType Directory -Path target/package/docs -Force | Out-Null
           Copy-Item -LiteralPath docs/api.md, docs/images -Destination target/package/docs -Recurse -Force
-          Compress-Archive -LiteralPath target/release/Alas-Gyre.exe, target/release/gyre-gateway.exe, LICENSE, README.md, README.zh-cn.md, target/package/docs -DestinationPath $zip -Force
-          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+          Compress-Archive -LiteralPath target/release/Alas-Gyre.exe, LICENSE, README.md, README.zh-cn.md, target/package/docs -DestinationPath $desktop -Force
+          Compress-Archive -LiteralPath target/release/gyre-gateway.exe, LICENSE, docs/api.md -DestinationPath $gateway -Force
+          foreach ($zip in $desktop, $gateway) {
+            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: Alas-Gyre-Windows-x64
-          path: target/release/Alas-Gyre-Windows-x64.zip*
+          path: target/release/Alas-Gyre*-Windows-x64.zip*
           if-no-files-found: error
           compression-level: 0
 
@@ -55,4 +59,4 @@ jobs:
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" Alas-Gyre-Windows-x64.zip*
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}" Alas-Gyre*-Windows-x64.zip*

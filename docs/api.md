@@ -1,6 +1,17 @@
 # 本地网关 API
 
-运行 `Alas-Gyre.exe` 或单独运行 `gyre-gateway.exe`。网关只监听 IPv4 回环地址，默认端口为 `27667`。所有请求共用下列接口。
+需要固定入口时运行 `gyre-gateway.exe`，按 Ctrl+C 退出。首次启动会创建 `%APPDATA%\Alas-Gyre\settings.json`。使用环境变量 `GYRE_CONFIG` 可指定其他文件。独立网关和内置网关都只监听 IPv4 回环地址。
+
+| 配置项 | 用途 |
+| --- | --- |
+| `webui_url`、`password` | 此网关连接的 ALAS WebUI 根地址和原生密码，默认 `http://127.0.0.1:22267`，密码可留空 |
+| `gateway_port` | 独立网关监听端口，也是桌面自动检测的本机端口，默认 `27667` |
+| `token` | 本机网关的 Bearer 令牌，首次启动自动生成 |
+| `gateway_url`、`gateway_token` | 客户端优先检测的独立网关及其令牌。留空时直接检测本机，同一回环地址可使用本机令牌 |
+
+修改独立监听端口或本机令牌前请退出两个程序。远端网关地址支持 `https://gateway.example.com` 或 `wss://gateway.example.com/ws` 等格式，需要可达且受信任的入口，单独填写该网关的 `token`。不要公开配置文件。桌面会验证 `system.health`，只有通过鉴权且返回有效状态的独立网关才会被选用。`online: false` 表示网关可达而 ALAS 离线。
+
+桌面检测不到独立网关时使用进程内服务，监听临时回环端口。该端口显示在设置页，切换到独立网关或退出桌面后即释放。以下示例使用独立网关的默认端口。
 
 | 传输 | 默认入口 | 用法 |
 | --- | --- | --- |
@@ -62,7 +73,7 @@
 
 ## PowerShell 只读示例
 
-本例从当前用户的配置文件读取凭据，输出实例列表。不要将配置或授权头写入日志。
+请先启动本机独立网关。本例从当前用户的配置文件读取凭据，输出实例列表。不要将配置或授权头写入日志。
 
 ```powershell
 $path = if ($env:GYRE_CONFIG) { $env:GYRE_CONFIG } else { Join-Path $env:APPDATA 'Alas-Gyre\settings.json' }

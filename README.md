@@ -9,7 +9,7 @@ A compact Windows controller for AzurLaneAutoScript (ALAS). The Rust and Iced de
 ## Quick start
 
 1. Start ALAS as usual. Check that its native WebUI opens in a browser on the desktop machine.
-2. Extract `Alas-Gyre-Windows-x64.zip`. Keep `Alas-Gyre.exe` and `gyre-gateway.exe` together and run `Alas-Gyre.exe`.
+2. Extract `Alas-Gyre-Windows-x64.zip` and run `Alas-Gyre.exe`. The desktop executable includes the gateway and runs on its own.
 3. Enter the WebUI root URL and optional ALAS password, then select **保存** (Save). The default is `http://127.0.0.1:22267`. Use an HTTP or HTTPS origin without credentials, a subpath or query parameters.
 4. Use the button on each row to start or stop the scheduler. Right-click a row and choose **重启** to restart. Double-click a row or select **打开 WebUI** to open ALAS for logs, screenshots and configuration.
 
@@ -23,13 +23,23 @@ For a remote ALAS host, use a trusted WebUI address reachable from your desktop 
 - Closing the window hides it in the system tray by default. Left-click the tray icon to restore it or right-click for mode switching and exit.
 - Controls are disabled while disconnected. The app reconnects automatically. If the outcome of an operation is unclear, check the next status update or the WebUI before trying again.
 
-## Local gateway
+## Gateway selection
 
-The desktop launches a local child gateway and stops it on exit. Scripts can also run `gyre-gateway.exe` first. The desktop reuses an existing gateway. Stop a standalone gateway with Ctrl+C.
+The desktop checks for gateways on startup and after saving connection changes. It waits four seconds between checks. Both window modes show the active gateway.
 
-The gateway shares a status snapshot across clients and translates requests into button actions within a native PyWebIO session. The desktop prefers WebSocket and falls back to HTTP with the same JSON-RPC methods. The connection from the gateway to ALAS still requires WebSocket. Changes to the native WebUI protocol may affect status detection or control.
+| Priority | Gateway | Setup |
+| --- | --- | --- |
+| 1 | Configured | Enter an HTTP, HTTPS, WS or WSS origin and gateway token in Settings. The optional paths `/ws` and `/rpc` are accepted. |
+| 2 | Local standalone | Extract `Alas-Gyre-Gateway-Windows-x64.zip` and run `gyre-gateway.exe`. Leave both gateway fields blank when sharing local settings. |
+| 3 | Embedded | Starts in the desktop process when neither standalone gateway is available. Settings shows the assigned loopback port. |
 
-Both programs use `%APPDATA%\Alas-Gyre\settings.json` or the file specified by `GYRE_CONFIG`. The gateway binds only to loopback, defaulting to `127.0.0.1:27667`. Exit both programs before changing the port or token. **The file contains the generated gateway token and optional WebUI password in plain text. Keep it private.**
+Starting a standalone gateway later also works. The desktop waits for pending actions, clears old rows and subscribes to the selected gateway. It falls back on gateway failure and switches back on recovery. An accessible gateway stays selected when ALAS itself is offline. Check the displayed source before controlling an instance, especially when gateways use different ALAS hosts.
+
+For a stable API address or scripts that outlive the desktop, run the standalone gateway. It listens on loopback only, normally `127.0.0.1:27667`. Stop it with Ctrl+C. Discovery is limited to the configured endpoint and the local port. Remote gateways require a reachable endpoint and their own token. Prefer HTTPS or WSS. The WebUI button opens the URL saved on the desktop.
+
+The desktop prefers WebSocket and falls back to HTTP with the same JSON-RPC methods. The gateway still requires native WebSocket access to ALAS.
+
+Both programs use `%APPDATA%\Alas-Gyre\settings.json` or the file specified by `GYRE_CONFIG`. **The file contains gateway tokens and the optional WebUI password in plain text. Keep it private.**
 
 ## Upgrading
 
