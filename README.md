@@ -15,7 +15,7 @@ A compact Windows controller for AzurLaneAutoScript (ALAS). The Rust and Iced de
 
 For a remote ALAS host, use a trusted WebUI address reachable from your desktop with WebSocket support. A remote server listening only on `127.0.0.1` cannot be reached by entering its LAN IP. Prefer HTTPS for remote connections.
 
-<img src="docs/images/settings.png" width="358" alt="WebUI address, password, startup, tray and window settings">
+<img src="docs/images/settings.png" width="358" alt="WebUI address, password, startup, tray and window settings"> <img src="docs/images/gateway.png" width="358" alt="Standalone gateway listener, tokens and API endpoints">
 
 ## Window controls
 
@@ -35,9 +35,15 @@ The desktop checks for gateways on startup and after saving connection changes. 
 
 Starting a standalone gateway later also works. The desktop waits for pending actions, clears old rows and subscribes to the selected gateway. It falls back on gateway failure and switches back on recovery. An accessible gateway stays selected when ALAS itself is offline. Check the displayed source before controlling an instance, especially when gateways use different ALAS hosts.
 
-For a stable API address or scripts that outlive the desktop, run the standalone gateway. It listens on loopback only, normally `127.0.0.1:27667`. Stop it with Ctrl+C. Discovery is limited to the configured endpoint and the local port. Remote gateways require a reachable endpoint and their own token. Prefer HTTPS or WSS. The WebUI button opens the URL saved on the desktop.
+## Managing the standalone gateway
 
-The desktop prefers WebSocket and falls back to HTTP with the same JSON-RPC methods. The gateway still requires native WebSocket access to ALAS.
+Run `gyre-gateway.exe` for a stable address or scripts that outlive the desktop. Stop it with Ctrl+C. Open **设置 → 本机独立网关** to edit the listener, copy the WS and HTTP endpoints, and reveal, copy or reset either token. Save to apply changes. The standalone process reloads the listener automatically.
+
+- The default is `127.0.0.1:27667`. Loopback and RFC 1918 addresses need no extra confirmation. Other addresses, including `0.0.0.0` and `100.64.0.0/10`, require confirmation. The embedded gateway stays on loopback. All connections use IPv4.
+- Every connection requires a token. Use the read-only token to query or subscribe. Starting, stopping and restarting require the read/write token. Resetting a token revokes it for all clients sharing it when you save. Upgrades retain the old token as the read/write token.
+- To use another machine's gateway, enter its address and token under **常规**. Discovery only checks the configured and local endpoints. HTTP and WS carry the token in plaintext. Use trusted networks and prefer HTTPS or WSS for remote access. The WebUI button opens the URL saved on the desktop.
+
+The desktop prefers WebSocket and falls back to HTTP for queries and controls. **After upgrading, `instances.list` returns one snapshot.** Call `instances.subscribe` on WebSocket to start receiving updates, and `instances.unsubscribe` to stop them. The gateway still requires native WebSocket access to ALAS.
 
 Both programs use `%APPDATA%\Alas-Gyre\settings.json` or the file specified by `GYRE_CONFIG`. **The file contains gateway tokens and the optional WebUI password in plain text. Keep it private.**
 
