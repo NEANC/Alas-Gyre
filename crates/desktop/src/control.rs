@@ -21,11 +21,15 @@ impl Default for Panel {
 }
 
 impl Panel {
-    /// 保留离线前的列表，恢复连接后整体替换。
+    /// 离线时只保留实例名称，恢复连接后整体替换。
     pub fn receive(&mut self, transport: Transport, snapshot: Snapshot) {
         self.error = snapshot.error;
         if self.error.is_some() || transport == Transport::Offline {
             self.transport = Transport::Offline;
+            for item in &mut self.instances {
+                item.status = Status::Unknown;
+                item.task = None;
+            }
         } else {
             self.transport = transport;
             self.instances = snapshot.instances;
@@ -54,7 +58,8 @@ impl Panel {
     /// 解除操作锁，并在下次推送前显示网关返回的状态。
     pub fn finish(&mut self, name: &str, result: Option<Instance>) {
         self.pending.remove(name);
-        if let Some(instance) = result
+        if self.transport != Transport::Offline
+            && let Some(instance) = result
             && let Some(item) = self.instances.iter_mut().find(|item| item.name == name)
         {
             *item = instance;
@@ -71,6 +76,7 @@ mod tests {
     fn offline_retains_rows_and_disables_commands() {
         let mut panel = Panel::default();
         panel.receive(Transport::Http, snapshot(Status::Running));
+        panel.instances[0].task = Some("Daily".into());
         assert_eq!(panel.action("daily"), Some(Action::Stop));
         panel.receive(
             Transport::Offline,
@@ -80,8 +86,30 @@ mod tests {
             },
         );
         assert_eq!(panel.instances.len(), 1);
+        assert_eq!(panel.instances[0].status, Status::Unknown);
+        assert!(panel.instances[0].task.is_none());
         assert_eq!(panel.action("daily"), None);
         assert!(!panel.begin("daily", Action::Restart));
+    }
+
+    /// 原生连接丢失时，迟到的操作结果不能让离线实例看起来仍在运行。
+    #[test]
+    fn late_reply_does_not_restore_offline_state() {
+        let mut panel = Panel::default();
+        panel.receive(Transport::WebSocket, snapshot(Status::Idle));
+        assert!(panel.begin("daily", Action::Start));
+        panel.receive(
+            Transport::WebSocket,
+            Snapshot {
+                error: Some("上游离线".into()),
+                ..Default::default()
+            },
+        );
+        panel.finish("daily", snapshot(Status::Running).instances.pop());
+        assert_eq!(panel.instances[0].status, Status::Unknown);
+        assert_eq!(panel.action("daily"), None);
+        panel.receive(Transport::Http, snapshot(Status::Running));
+        assert_eq!(panel.action("daily"), Some(Action::Stop));
     }
 
     /// 同一配置只允许一个未完成操作，推送刷新不能解除锁定。
