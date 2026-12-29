@@ -21,6 +21,40 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Error};
 
+/// 内置服务只用临时回环端口，停止后已订阅的客户端也要断开。
+#[tokio::test]
+async fn embedded_lifetime() {
+    let cfg = Settings {
+        webui_url: "http://127.0.0.1:1".into(),
+        ..Default::default()
+    };
+    let server = gyre_gateway::Gateway::bind(0).unwrap();
+    let port = server.port().unwrap();
+    let client = Client::new(&Settings {
+        gateway_port: port,
+        ..cfg.clone()
+    });
+    let task = tokio::spawn(server.serve(cfg));
+    let mut updates = client.watch();
+    let (transport, _) = timeout(Duration::from_millis(800), updates.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(transport, Transport::WebSocket);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(5), async {
+        while updates.recv().await.unwrap().0 != Transport::Offline {}
+    })
+    .await
+    .unwrap();
+}
+
 /// 只接受当前连接下的实例切换和一次启动。
 async fn webui(mut socket: WebSocket) {
     let frames = [

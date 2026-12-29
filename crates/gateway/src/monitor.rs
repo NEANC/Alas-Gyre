@@ -9,6 +9,7 @@ use tokio::{
 
 pub struct Hub {
     pub latest: watch::Sender<Published>,
+    pub stopped: watch::Receiver<()>,
     refresh: Notify,
 }
 
@@ -26,8 +27,9 @@ struct Source {
 
 impl Hub {
     /// 冷启动时没有可操作的实例。
-    pub fn new() -> Arc<Self> {
+    pub fn new(stopped: watch::Receiver<()>) -> Arc<Self> {
         Arc::new(Self {
+            stopped,
             latest: watch::Sender::new(Published::connecting()),
             refresh: Notify::new(),
         })
