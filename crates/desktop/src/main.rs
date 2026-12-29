@@ -438,6 +438,7 @@ mod tests {
                 task: None,
             }],
             error: None,
+            read_only: false,
         };
         let _ = app.update(Message::Snapshot(
             old,

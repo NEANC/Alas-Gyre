@@ -110,8 +110,8 @@ impl Client {
 
     /// 读取首个快照和后续推送，断线时立即通过 HTTP 刷新。
     async fn updates(&self, tx: &mpsc::Sender<(Transport, Snapshot)>) -> Result<()> {
-        let request = request("instances.list", json!({}));
-        let (socket, result) = self.call(&request).await?;
+        let subscribe = request("instances.subscribe", json!({}));
+        let (socket, result) = self.call(&subscribe).await?;
         if let Some(mut socket) = socket {
             self.publish(tx, Transport::WebSocket, result).await?;
             while let Some(text) = timeout(TIMEOUT, receive(&mut socket)).await.ok().flatten() {
@@ -124,7 +124,7 @@ impl Client {
                 self.publish(tx, Transport::WebSocket, message["params"].take())
                     .await?;
             }
-            let result = self.http(&request).await?;
+            let result = self.http(&subscribe).await?;
             self.publish(tx, Transport::Http, result).await
         } else {
             self.publish(tx, Transport::Http, result).await
@@ -226,13 +226,20 @@ impl Client {
                 .ok()
                 .flatten();
                 if let Some(text) = reply {
-                    let response =
+                    let response: Value =
                         serde_json::from_str(&text).map_err(|_| anyhow!("网关响应无效"))?;
+                    // 旧网关没有显式订阅方法，仍可用列表接口轮询。
+                    if request["method"] == "instances.subscribe"
+                        && response["id"] == request["id"]
+                        && response["error"]["code"] == -32601
+                    {
+                        return Ok((None, self.http(request).await?));
+                    }
                     return Ok((Some(socket), self.result(request, response)?));
                 }
                 if !matches!(
                     request["method"].as_str(),
-                    Some("instances.list" | "system.health")
+                    Some("instances.subscribe" | "system.health")
                 ) {
                     bail!("控制结果未知，请刷新状态");
                 }
@@ -245,8 +252,15 @@ impl Client {
         Ok((None, self.http(request).await?))
     }
 
-    /// 通过 HTTP 调用同一网关方法。
-    async fn http(&self, request: &Value) -> Result<Value> {
+    /// HTTP 没有订阅通道，改为单次读取，其余请求保持原样。
+    async fn http(&self, rpc: &Value) -> Result<Value> {
+        let list;
+        let request = if rpc["method"] == "instances.subscribe" {
+            list = request("instances.list", json!({}));
+            &list
+        } else {
+            rpc
+        };
         let auth = self.auth.as_ref().ok_or_else(|| anyhow!("网关令牌无效"))?;
         let response = self
             .http

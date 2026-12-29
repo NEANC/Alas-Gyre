@@ -17,6 +17,8 @@ pub use client::{Client, Transport};
 pub struct Snapshot {
     pub instances: Vec<Instance>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]

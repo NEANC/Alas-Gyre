@@ -83,6 +83,7 @@ mod tests {
             Snapshot {
                 instances: vec![],
                 error: Some("offline".into()),
+                read_only: false,
             },
         );
         assert_eq!(panel.instances.len(), 1);
@@ -147,6 +148,7 @@ mod tests {
                 task: None,
             }],
             error: None,
+            read_only: false,
         }
     }
 }

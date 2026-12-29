@@ -1205,6 +1205,7 @@ dependencies = [
  "alas-native",
  "anyhow",
  "axum",
+ "futures-util",
  "gyre",
  "reqwest",
  "serde_json",

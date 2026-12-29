@@ -17,20 +17,27 @@ async fn shutdown() {
     }
 }
 
-/// 独立进程只负责加载配置、启动服务和处理退出信号。
+/// 监听地址变更后先释放旧端口，再按已确认的配置重新监听。
+async fn run() -> Result<()> {
+    loop {
+        let cfg = Settings::load()?;
+        let server = Gateway::standalone(&cfg)?;
+        if std::env::args().nth(1).is_none() {
+            println!(
+                "Alas-Gyre  {}  /ws  /rpc\n配置文件  {}",
+                cfg.listen_addr(),
+                gyre::config_path()?.display()
+            );
+        }
+        server.serve(cfg).await?;
+    }
+}
+
+/// 重载监听器时保留同一退出信号。
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let cfg = Settings::load()?;
-    let server = Gateway::bind(cfg.gateway_port)?;
-    if std::env::args().nth(1).is_none() {
-        println!(
-            "Alas-Gyre  127.0.0.1:{}  /ws  /rpc\n配置文件  {}",
-            server.port()?,
-            gyre::config_path()?.display()
-        );
-    }
     tokio::select! {
-        result = server.serve(cfg) => result,
+        result = run() => result,
         _ = shutdown() => Ok(()),
     }
 }

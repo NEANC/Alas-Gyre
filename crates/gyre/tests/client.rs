@@ -135,7 +135,7 @@ async fn watch_recovers_websocket_and_stops_on_drop() {
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 ws.on_upgrade(move |mut socket| async move {
-                    let request = read(&mut socket, &headers, "instances.list").await;
+                    let request = read(&mut socket, &headers, "instances.subscribe").await;
                     send(&mut socket, reply(&request, json!({"instances":[],"error":null}))).await;
                     let push = json!({
                         "jsonrpc":"2.0", "method":"instances.changed",
@@ -161,6 +161,34 @@ async fn watch_recovers_websocket_and_stops_on_drop() {
         .await
         .unwrap()
         .unwrap();
+}
+
+/// 旧网关只实现列表接口，订阅方法不存在时仍可获取状态。
+#[tokio::test]
+async fn watch_legacy_gateway() {
+    let router = Router::new()
+        .route(
+            "/ws",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let request = read(&mut socket, &headers, "instances.subscribe").await;
+                    send(
+                        &mut socket,
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601}}),
+                    )
+                    .await;
+                })
+            }),
+        )
+        .route(
+            "/rpc",
+            post(|Json(request): Json<Value>| async move {
+                assert_eq!(request["method"], "instances.list");
+                Json(reply(&request, json!({"instances":[],"error":null})))
+            }),
+        );
+    let mut updates = serve(router).await.watch();
+    assert_eq!(next_update(&mut updates).await.0, Transport::Http);
 }
 
 /// 升级失败时允许通过 HTTP 执行一次控制。
@@ -336,7 +364,7 @@ async fn watch_recovers_after_disconnect() {
             "/ws",
             get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
                 ws.on_upgrade(move |mut socket| async move {
-                    let request = read(&mut socket, &headers, "instances.list").await;
+                    let request = read(&mut socket, &headers, "instances.subscribe").await;
                     send(
                         &mut socket,
                         reply(&request, json!({"instances":[],"error":null})),

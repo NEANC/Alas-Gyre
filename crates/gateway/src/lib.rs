@@ -3,7 +3,7 @@ mod monitor;
 
 use anyhow::{Context, Result};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
         DefaultBodyLimit, Request, State,
@@ -14,99 +14,180 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use gyre::{Action, Settings};
+use gyre::{Action, Settings, Snapshot};
 use monitor::Hub;
 use serde_json::{Value, json};
 use std::{
-    net::{Ipv4Addr, TcpListener},
+    net::{Ipv4Addr, SocketAddrV4, TcpListener},
     sync::Arc,
 };
 use tokio::sync::watch;
 
 type Shared = Arc<Hub>;
 
-/// 独立程序和桌面内置服务共用同一个回环监听器和路由表。
-pub struct Gateway(TcpListener);
+/// 内置服务固定在回环，只有独立进程读取本机监听设置。
+pub struct Gateway {
+    listener: TcpListener,
+    standalone: bool,
+}
 
 impl Gateway {
     /// 端口为零时由系统为桌面选择空闲端口。
     pub fn bind(port: u16) -> Result<Self> {
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, port)).context("无法监听本地网关端口")?;
+        Self::listen(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), false)
+    }
+
+    /// 手动编辑的配置同样必须通过监听确认与令牌校验。
+    pub fn standalone(cfg: &Settings) -> Result<Self> {
+        cfg.validate()?;
+        Self::listen(cfg.listen_addr(), true)
+    }
+
+    /// 只创建 IPv4 监听套接字。
+    fn listen(addr: SocketAddrV4, standalone: bool) -> Result<Self> {
+        let listener = TcpListener::bind(addr).with_context(|| format!("无法监听网关 {addr}"))?;
         listener.set_nonblocking(true)?;
-        Ok(Self(listener))
+        Ok(Self {
+            listener,
+            standalone,
+        })
     }
 
     /// 返回实际监听的端口，供客户端连接。
     pub fn port(&self) -> Result<u16> {
-        Ok(self.0.local_addr()?.port())
+        Ok(self.listener.local_addr()?.port())
     }
 
     /// 服务结束时通知已升级的 WebSocket，防止继续使用旧网关。
     pub async fn serve(self, cfg: Settings) -> Result<()> {
-        let listener = tokio::net::TcpListener::from_std(self.0)?;
-        let auth = format!("Bearer {}", cfg.token);
+        let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let (_lifetime, stopped) = watch::channel(());
-        let hub = Hub::new(stopped);
+        let hub = Hub::new(stopped, cfg, self.standalone);
         let app = Router::new()
             .route("/rpc", post(http))
             .route("/ws", get(upgrade))
             .layer(DefaultBodyLimit::max(16 * 1024))
-            .layer(middleware::from_fn_with_state(auth, authenticate))
+            .layer(middleware::from_fn_with_state(hub.clone(), authenticate))
             .with_state(hub.clone());
         tokio::select! {
             result = axum::serve(listener, app) => Ok(result?),
-            result = hub.monitor(cfg) => result,
+            result = hub.monitor() => result,
         }
     }
 }
 
+#[derive(Clone)]
+struct Access {
+    token: String,
+    read_only: bool,
+}
+
+impl Access {
+    /// 已建立的连接必须始终使用同一权限下仍然有效的令牌。
+    fn valid(&self, hub: &Hub) -> bool {
+        hub.current().is_ok_and(|cfg| {
+            if self.read_only {
+                self.token == cfg.readonly_token
+            } else {
+                self.token == cfg.token
+            }
+        })
+    }
+
+    /// 权限只属于当前连接，不写入共享快照。
+    fn snapshot(&self, snapshot: &Snapshot) -> Value {
+        let mut value = json!(snapshot);
+        if self.read_only {
+            value["read_only"] = true.into();
+        }
+        value
+    }
+}
+
 /// 在读取请求体或接受 WebSocket 握手之前校验唯一的授权头。
-async fn authenticate(State(auth): State<String>, req: Request, next: Next) -> Response {
+async fn authenticate(State(hub): State<Shared>, mut req: Request, next: Next) -> Response {
     let mut values = req.headers().get_all(AUTHORIZATION).iter();
-    if values.next().map(|v| v.as_bytes()) != Some(auth.as_bytes()) || values.next().is_some() {
+    let Some(token) = values
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| !s.is_empty())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if values.next().is_some() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    let Ok(cfg) = hub.current() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let read_only = token == cfg.readonly_token;
+    if !read_only && token != cfg.token {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let access = Access {
+        token: token.to_owned(),
+        read_only,
+    };
+    req.extensions_mut().insert(access);
     next.run(req).await
 }
 
 /// HTTP 客户端与 WebSocket 客户端发送相同的 JSON 消息。
-async fn http(State(hub): State<Shared>, body: Bytes) -> Json<Value> {
-    Json(dispatch(&hub, &body).await)
+async fn http(
+    State(hub): State<Shared>,
+    Extension(access): Extension<Access>,
+    body: Bytes,
+) -> Json<Value> {
+    Json(dispatch(&hub, &body, &access, None).await)
 }
 
-/// 限制来自本机的消息长度。
-async fn upgrade(State(hub): State<Shared>, ws: WebSocketUpgrade) -> Response {
+/// 在握手中确定连接权限，并限制每条消息的长度。
+async fn upgrade(
+    State(hub): State<Shared>,
+    Extension(access): Extension<Access>,
+    ws: WebSocketUpgrade,
+) -> Response {
     ws.max_message_size(16 * 1024)
-        .on_upgrade(move |socket| session(hub, socket))
+        .on_upgrade(move |socket| session(hub, socket, access))
 }
 
-/// 请求列表后才推送，控制连接不会被异步通知抢先响应。
-async fn session(hub: Shared, mut socket: WebSocket) {
+struct Subscription {
+    active: bool,
+    updates: watch::Receiver<monitor::Published>,
+}
+
+/// 仅显式订阅后推送，撤销令牌时关闭对应的长连接。
+async fn session(hub: Shared, mut socket: WebSocket, access: Access) {
     let mut stopped = hub.stopped.clone();
-    let mut updates = hub.latest.subscribe();
-    let mut subscribed = false;
+    let mut keys = hub.keys_changed.subscribe();
+    let mut subscription = Subscription {
+        active: false,
+        updates: hub.latest.subscribe(),
+    };
     loop {
         let value = tokio::select! {
             _ = stopped.changed() => break,
+            _ = keys.changed() => {
+                if !access.valid(&hub) { break; }
+                continue;
+            },
             message = socket.recv() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        let result = dispatch(&hub, text.as_bytes()).await;
-                        if result["result"].get("instances").is_some() {
-                            subscribed = true;
-                        }
-                        result
+                        if !access.valid(&hub) { break; }
+                        dispatch(&hub, text.as_bytes(), &access, Some(&mut subscription)).await
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => break,
                 }
             }
-            changed = updates.changed(), if subscribed => {
-                if changed.is_err() {
+            changed = subscription.updates.changed(), if subscription.active => {
+                if changed.is_err() || !access.valid(&hub) {
                     break;
                 }
-                json!({"jsonrpc":"2.0", "method":"instances.changed", "params":updates.borrow_and_update().snapshot})
+                let snapshot = access.snapshot(&subscription.updates.borrow_and_update().snapshot);
+                json!({"jsonrpc":"2.0", "method":"instances.changed", "params":snapshot})
             }
         };
         if socket.send(Message::text(value.to_string())).await.is_err() {
@@ -116,7 +197,12 @@ async fn session(hub: Shared, mut socket: WebSocket) {
 }
 
 /// 校验单个有 ID 的请求，所有操作只在这里分派一次。
-async fn dispatch(hub: &Hub, body: &[u8]) -> Value {
+async fn dispatch(
+    hub: &Hub,
+    body: &[u8],
+    access: &Access,
+    subscription: Option<&mut Subscription>,
+) -> Value {
     let Ok(request) = serde_json::from_slice::<Value>(body) else {
         return error(&Value::Null, -32700, "无效的 JSON");
     };
@@ -139,8 +225,22 @@ async fn dispatch(hub: &Hub, body: &[u8]) -> Value {
             let current = hub.latest.borrow();
             json!({"online":current.snapshot.error.is_none(),"error":current.snapshot.error})
         }
-        "instances.list" => json!(hub.latest.borrow().snapshot),
+        "instances.list" => access.snapshot(&hub.latest.borrow().snapshot),
+        "instances.subscribe" | "instances.unsubscribe" => {
+            let Some(sub) = subscription else {
+                return error(id, -32601, "仅 WebSocket 支持订阅");
+            };
+            sub.active = method == "instances.subscribe";
+            if sub.active {
+                access.snapshot(&sub.updates.borrow_and_update().snapshot)
+            } else {
+                json!({"subscribed":false})
+            }
+        }
         "instances.status" | "instances.start" | "instances.stop" | "instances.restart" => {
+            if access.read_only && method != "instances.status" {
+                return error(id, -32003, "只读令牌不能控制实例");
+            }
             let Some(name) = params["name"]
                 .as_str()
                 .filter(|name| !name.trim().is_empty())
@@ -166,7 +266,7 @@ async fn dispatch(hub: &Hub, body: &[u8]) -> Value {
                 _ => None,
             };
             if let Some(action) = action {
-                match hub.control(&state, name, action).await {
+                match hub.control(&state, name, action, &access.token).await {
                     Ok(updated) => json!(updated),
                     Err(e) => return error(id, -32002, &e.to_string()),
                 }

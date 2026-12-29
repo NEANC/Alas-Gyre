@@ -1,7 +1,7 @@
 use alas_native::Alas;
 use anyhow::{Result, ensure};
 use gyre::{Action, Instance, Settings, Snapshot};
-use std::{sync::Arc, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, watch},
     time::{sleep, timeout},
@@ -10,6 +10,9 @@ use tokio::{
 pub struct Hub {
     pub latest: watch::Sender<Published>,
     pub stopped: watch::Receiver<()>,
+    pub keys_changed: watch::Sender<()>,
+    settings: Settings,
+    standalone: bool,
     refresh: Notify,
 }
 
@@ -27,16 +30,34 @@ struct Source {
 
 impl Hub {
     /// 冷启动时没有可操作的实例。
-    pub fn new(stopped: watch::Receiver<()>) -> Arc<Self> {
+    pub fn new(stopped: watch::Receiver<()>, settings: Settings, standalone: bool) -> Arc<Self> {
         Arc::new(Self {
             stopped,
+            settings,
+            standalone,
+            keys_changed: watch::Sender::new(()),
             latest: watch::Sender::new(Published::connecting()),
             refresh: Notify::new(),
         })
     }
 
-    /// 更改连接设置时取消旧的读取。端口和网关密钥必须在重启后生效。
-    pub async fn monitor(&self, mut cfg: Settings) -> Result<()> {
+    /// 在鉴权和推送时复核磁盘上的令牌，避免轮询间隔内继续使用已撤销的凭据。
+    pub fn current(&self) -> Result<Cow<'_, Settings>> {
+        ensure!(self.stopped.has_changed().is_ok(), "网关已经停止");
+        if !self.standalone {
+            return Ok(Cow::Borrowed(&self.settings));
+        }
+        let saved = Settings::load()?;
+        ensure!(
+            saved.listen_addr() == self.settings.listen_addr(),
+            "监听地址已变更"
+        );
+        Ok(Cow::Owned(saved))
+    }
+
+    /// 地址变更由独立进程重新绑定。只更新令牌时保留其他凭据的订阅。
+    pub async fn monitor(&self) -> Result<()> {
+        let mut cfg = self.settings.clone();
         loop {
             self.latest.send_replace(Published::connecting());
             let source = Arc::new(Source {
@@ -45,19 +66,26 @@ impl Hub {
             });
             let scan = self.poll(source);
             tokio::pin!(scan);
+            if !self.standalone {
+                scan.await;
+                return Ok(());
+            }
             loop {
                 tokio::select! {
                     _ = &mut scan => return Ok(()),
                     _ = sleep(Duration::from_secs(1)) => {
                         let next = Settings::load()?;
-                        ensure!(
-                            next.token == cfg.token && next.gateway_port == cfg.gateway_port,
-                            "网关设置变更，请重新启动网关"
-                        );
+                        if next.listen_addr() != cfg.listen_addr() {
+                            return Ok(());
+                        }
+                        if next.token != cfg.token || next.readonly_token != cfg.readonly_token {
+                            self.keys_changed.send_replace(());
+                        }
                         if next.webui_url != cfg.webui_url || next.password != cfg.password {
                             cfg = next;
                             break;
                         }
+                        cfg = next;
                     }
                 }
             }
@@ -72,7 +100,7 @@ impl Hub {
                 _ = self.refresh.notified() => {}
                 result = timeout(Duration::from_secs(10), source.api.scan()) => {
                     let snapshot = match result {
-                        Ok(Ok(instances)) => Snapshot { instances, error: None },
+                        Ok(Ok(instances)) => Snapshot { instances, ..Default::default() },
                         Ok(Err(e)) => Snapshot { error: Some(e.to_string()), ..Default::default() },
                         Err(_) => Snapshot { error: Some("读取 ALAS 状态超时".into()), ..Default::default() },
                     };
@@ -92,16 +120,17 @@ impl Hub {
         current: &Published,
         name: &str,
         action: Action,
+        token: &str,
     ) -> Result<Instance> {
         let source = current
             .source
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("尚未连接 ALAS"))?;
-        let saved = Settings::load()?;
+        let saved = self.current()?;
         ensure!(
             saved.webui_url == source.settings.webui_url
                 && saved.password == source.settings.password
-                && saved.token == source.settings.token,
+                && saved.token == token,
             "连接设置已变更，请等待刷新"
         );
         let result = source.api.control(name, action).await;
