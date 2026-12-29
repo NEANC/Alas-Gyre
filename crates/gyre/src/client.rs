@@ -30,15 +30,32 @@ pub enum Transport {
 
 #[derive(Clone)]
 pub struct Client {
-    address: String,
+    origin: String,
     auth: Option<HeaderValue>,
     http: reqwest::Client,
 }
 
 impl Client {
-    /// 仅连接本地网关，关闭代理、重定向和 HTTP 自动重试。
+    /// 连接同一配置文件指定的本机独立网关。
     pub fn new(settings: &Settings) -> Self {
-        let auth = HeaderValue::from_str(&format!("Bearer {}", settings.token))
+        Self::local(settings.gateway_port, &settings.token)
+    }
+
+    /// 本地端口也可以是系统分配给内置网关的临时端口。
+    pub fn local(port: u16, token: &str) -> Self {
+        Self::from_origin(format!("http://127.0.0.1:{port}"), token)
+    }
+
+    /// 使用独立于 WebUI 的地址和令牌连接用户配置的网关。
+    pub fn custom(settings: &Settings) -> Result<Option<Self>> {
+        Ok(settings
+            .gateway_endpoint()?
+            .map(|(origin, token)| Self::from_origin(origin, token)))
+    }
+
+    /// 关闭代理、重定向和 HTTP 自动重试，避免泄露凭据或重复写入。
+    fn from_origin(origin: String, token: &str) -> Self {
+        let auth = HeaderValue::from_str(&format!("Bearer {token}"))
             .ok()
             .map(|mut value| {
                 value.set_sensitive(true);
@@ -50,12 +67,8 @@ impl Client {
             .retry(reqwest::retry::never())
             .timeout(TIMEOUT)
             .build()
-            .expect("无法创建本地 HTTP 客户端");
-        Self {
-            address: format!("127.0.0.1:{}", settings.gateway_port),
-            auth,
-            http,
-        }
+            .expect("无法创建 HTTP 客户端");
+        Self { origin, auth, http }
     }
 
     /// 订阅状态，接收端关闭时立即取消连接和重试。
@@ -136,9 +149,36 @@ impl Client {
         Ok(instance)
     }
 
+    /// 自动检测先以匿名请求确认端口要求鉴权，再使用本机令牌验证网关。
+    pub async fn probe_local(&self) -> Result<()> {
+        let response = self
+            .http
+            .post(format!("{}/rpc", self.origin))
+            .send()
+            .await
+            .map_err(|_| anyhow!("未检测到本机网关"))?;
+        ensure!(
+            response.status() == reqwest::StatusCode::UNAUTHORIZED,
+            "本机端口未提供网关鉴权"
+        );
+        self.probe().await
+    }
+
+    /// 只验证网关身份。上游 ALAS 离线时仍应使用已经认证的独立网关。
+    pub async fn probe(&self) -> Result<()> {
+        self.health_result().await.map(|_| ())
+    }
+
+    /// 要求有明确的上游在线标记，拒绝其他服务的响应。
+    async fn health_result(&self) -> Result<Value> {
+        let (_, result) = self.call(&request("system.health", json!({}))).await?;
+        ensure!(result["online"].is_boolean(), "网关健康响应无效");
+        Ok(result)
+    }
+
     /// 检查网关和上游是否可用。
     pub async fn health(&self) -> Result<()> {
-        let (_, result) = self.call(&request("system.health", json!({}))).await?;
+        let result = self.health_result().await?;
         if result["online"] != true {
             bail!(
                 "{}",
@@ -151,7 +191,7 @@ impl Client {
     /// 握手失败时可回退 HTTP，开始写入后仅允许重试读取。
     async fn call(&self, request: &Value) -> Result<(Option<Socket>, Value)> {
         let auth = self.auth.as_ref().ok_or_else(|| anyhow!("网关令牌无效"))?;
-        let mut upgrade = format!("ws://{}/ws", self.address)
+        let mut upgrade = format!("ws{}/ws", &self.origin[4..])
             .into_client_request()
             .map_err(|_| anyhow!("网关地址无效"))?;
         upgrade.headers_mut().insert(AUTHORIZATION, auth.clone());
@@ -192,7 +232,7 @@ impl Client {
         let auth = self.auth.as_ref().ok_or_else(|| anyhow!("网关令牌无效"))?;
         let response = self
             .http
-            .post(format!("http://{}/rpc", self.address))
+            .post(format!("{}/rpc", self.origin))
             .header(AUTHORIZATION, auth.clone())
             .json(request)
             .send()

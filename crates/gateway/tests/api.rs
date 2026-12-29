@@ -157,6 +157,13 @@ async fn gateway_roundtrip() {
         1,
         "首次发现应复用原生会话"
     );
+    client.probe_local().await.unwrap();
+    assert!(
+        Client::local(cfg.gateway_port, "wrong-token")
+            .probe_local()
+            .await
+            .is_err()
+    );
     client.health().await.unwrap();
     for (method, expected) in [("instances.status", "idle"), ("instances.start", "running")] {
         let reply: Value = post()

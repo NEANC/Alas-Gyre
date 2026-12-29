@@ -28,6 +28,55 @@ async fn serve(router: Router) -> Client {
     Client::new(&settings)
 }
 
+/// 自定义网关使用自己的凭据，WS 握手失败时通过 HTTP 确认网关身份。
+#[tokio::test]
+async fn detect_custom_gateway_while_alas_is_offline() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = Settings {
+        gateway_url: format!("ws://{}/ws", listener.local_addr().unwrap()),
+        gateway_token: "test-secret".into(),
+        ..Default::default()
+    };
+    let router = Router::new().route(
+        "/rpc",
+        post(
+            |headers: HeaderMap, Json(request): Json<Value>| async move {
+                check(&headers, &request);
+                assert_eq!(request["method"], "system.health");
+                Json(reply(&request, json!({"online":false,"error":"ALAS 离线"})))
+            },
+        ),
+    );
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = Client::custom(&cfg).unwrap().unwrap();
+    client.probe().await.unwrap();
+    assert!(client.health().await.is_err());
+}
+
+/// 本机端口被无关服务占用时，自动检测不得向该服务发送本地令牌。
+#[tokio::test]
+async fn local_detection_rejects_unrelated_servers() {
+    let client = serve(Router::new().fallback(|headers: HeaderMap| async move {
+        assert!(!headers.contains_key("authorization"));
+        StatusCode::OK
+    }))
+    .await;
+    assert!(client.probe_local().await.is_err());
+}
+
+/// 需要有效的健康响应，不能将成功握手或格式不正确的响应算作独立网关。
+#[tokio::test]
+async fn probe_rejects_invalid_health_response() {
+    let client = serve(Router::new().route(
+        "/rpc",
+        post(|Json(request): Json<Value>| async move {
+            Json(reply(&request, json!({"online":"true"})))
+        }),
+    ))
+    .await;
+    assert!(client.probe().await.is_err());
+}
+
 /// 核对两种传输的认证和请求格式。
 fn check(headers: &HeaderMap, request: &Value) {
     assert_eq!(headers["authorization"], "Bearer test-secret");
