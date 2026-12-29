@@ -12,7 +12,7 @@ pub struct Hub {
     pub stopped: watch::Receiver<()>,
     pub keys_changed: watch::Sender<()>,
     settings: Settings,
-    standalone: bool,
+    follow_config: bool,
     refresh: Notify,
 }
 
@@ -30,11 +30,11 @@ struct Source {
 
 impl Hub {
     /// 冷启动时没有可操作的实例。
-    pub fn new(stopped: watch::Receiver<()>, settings: Settings, standalone: bool) -> Arc<Self> {
+    pub fn new(stopped: watch::Receiver<()>, settings: Settings, follow_config: bool) -> Arc<Self> {
         Arc::new(Self {
             stopped,
             settings,
-            standalone,
+            follow_config,
             keys_changed: watch::Sender::new(()),
             latest: watch::Sender::new(Published::connecting()),
             refresh: Notify::new(),
@@ -44,7 +44,7 @@ impl Hub {
     /// 在鉴权和推送时复核磁盘上的令牌，避免轮询间隔内继续使用已撤销的凭据。
     pub fn current(&self) -> Result<Cow<'_, Settings>> {
         ensure!(self.stopped.has_changed().is_ok(), "网关已经停止");
-        if !self.standalone {
+        if !self.follow_config {
             return Ok(Cow::Borrowed(&self.settings));
         }
         let saved = Settings::load()?;
@@ -66,7 +66,7 @@ impl Hub {
             });
             let scan = self.poll(source);
             tokio::pin!(scan);
-            if !self.standalone {
+            if !self.follow_config {
                 scan.await;
                 return Ok(());
             }

@@ -169,17 +169,32 @@ impl Settings {
                 Err(e) => return Err(e.error.into()),
             }
         }
-        let data = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
-        let mut saved: Self = serde_json::from_slice(&data)
-            .context("配置格式无效，请检查网关 IPv4 地址和端口，原文件已保留")?;
+        let _lock = Self::config_lock(path)?;
+        let mut saved = Self::read_at(path)?;
         if saved.readonly_token.is_empty() {
             saved.readonly_token = new_token();
-            saved.validate()?;
             saved.prepare(path)?.persist(path)?;
-            return Ok(saved);
         }
         saved.validate()?;
         Ok(saved)
+    }
+
+    /// 仅解析，不在持有写锁时递归触发升级。
+    fn read_at(path: &Path) -> Result<Self> {
+        let data = fs::read(path).with_context(|| format!("无法读取 {}", path.display()))?;
+        serde_json::from_slice(&data)
+            .context("配置格式无效，请检查网关 IPv4 地址和端口，原文件已保留")
+    }
+
+    /// Windows 替换文件时不能和读取交叠，读写在同一固定文件上串行。
+    fn config_lock(path: &Path) -> Result<fs::File> {
+        let file = fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_added_extension("lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// 在同一目录写入临时文件，网关不会读到写了一半的配置。
@@ -193,10 +208,19 @@ impl Settings {
         Ok(file)
     }
 
+    /// 保存前传入编辑时的配置版本。
+    pub fn save(&self, previous: &Self) -> Result<()> {
+        self.save_at(&config_path()?, previous)
+    }
+
     /// 校验成功后再原子替换配置。
-    pub fn save(&self) -> Result<()> {
-        let path = config_path()?;
-        self.prepare(&path)?.persist(path)?;
+    fn save_at(&self, path: &Path, previous: &Self) -> Result<()> {
+        let _lock = Self::config_lock(path)?;
+        ensure!(
+            Self::read_at(path)? == *previous,
+            "其他窗口已修改配置，请取消并重新打开设置"
+        );
+        self.prepare(path)?.persist(path)?;
         Ok(())
     }
 }
@@ -302,6 +326,45 @@ mod tests {
         );
         cfg.readonly_token = cfg.token.clone();
         assert!(cfg.validate().is_err());
+    }
+
+    /// 桌面与网关同时升级同一份旧文件时只能签发一个只读令牌。
+    #[test]
+    fn concurrent_migration_uses_one_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("readonly_token");
+        fs::write(&path, legacy.to_string()).unwrap();
+        let barrier = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..6)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        Settings::load_at(&path).unwrap().readonly_token
+                    })
+                })
+                .collect();
+            let keys: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+            let saved = Settings::load_at(&path).unwrap();
+            assert!(keys.iter().all(|key| key == &saved.readonly_token));
+        });
+    }
+
+    /// 旧窗口保存常规选项时不能复活已经撤销的令牌。
+    #[test]
+    fn stale_writer_cannot_restore_revoked_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = Settings::load_at(&path).unwrap();
+        let mut other = initial.clone();
+        other.token = new_token();
+        other.save_at(&path, &initial).unwrap();
+        let mut stale = initial.clone();
+        stale.always_on_top = true;
+        assert!(stale.save_at(&path, &initial).is_err());
+        assert!(Settings::load_at(&path).unwrap() == other);
     }
 
     /// 旧版设置默认自动检测本机，手动地址不能借用本地密钥访问远端。

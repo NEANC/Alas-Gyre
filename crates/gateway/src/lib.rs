@@ -28,13 +28,18 @@ type Shared = Arc<Hub>;
 /// 内置服务固定在回环，只有独立进程读取本机监听设置。
 pub struct Gateway {
     listener: TcpListener,
-    standalone: bool,
+    follow_config: bool,
 }
 
 impl Gateway {
     /// 端口为零时由系统为桌面选择空闲端口。
     pub fn bind(port: u16) -> Result<Self> {
         Self::listen(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), false)
+    }
+
+    /// 桌面内置服务跟随共享令牌，但始终只在本机回环上使用临时端口。
+    pub fn embedded() -> Result<Self> {
+        Self::listen(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), true)
     }
 
     /// 手动编辑的配置同样必须通过监听确认与令牌校验。
@@ -44,12 +49,12 @@ impl Gateway {
     }
 
     /// 只创建 IPv4 监听套接字。
-    fn listen(addr: SocketAddrV4, standalone: bool) -> Result<Self> {
+    fn listen(addr: SocketAddrV4, follow_config: bool) -> Result<Self> {
         let listener = TcpListener::bind(addr).with_context(|| format!("无法监听网关 {addr}"))?;
         listener.set_nonblocking(true)?;
         Ok(Self {
             listener,
-            standalone,
+            follow_config,
         })
     }
 
@@ -62,7 +67,7 @@ impl Gateway {
     pub async fn serve(self, cfg: Settings) -> Result<()> {
         let listener = tokio::net::TcpListener::from_std(self.listener)?;
         let (_lifetime, stopped) = watch::channel(());
-        let hub = Hub::new(stopped, cfg, self.standalone);
+        let hub = Hub::new(stopped, cfg, self.follow_config);
         let app = Router::new()
             .route("/rpc", post(http))
             .route("/ws", get(upgrade))
@@ -138,8 +143,12 @@ async fn http(
     State(hub): State<Shared>,
     Extension(access): Extension<Access>,
     body: Bytes,
-) -> Json<Value> {
-    Json(dispatch(&hub, &body, &access, None).await)
+) -> Result<Json<Value>, StatusCode> {
+    // 读取正文期间令牌可能被其他窗口撤销。
+    if !access.valid(&hub) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(dispatch(&hub, &body, &access, None).await))
 }
 
 /// 在握手中确定连接权限，并限制每条消息的长度。
@@ -282,4 +291,28 @@ async fn dispatch(
 /// 保留客户端提供的请求 ID，方便并发请求关联响应。
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 模拟已通过请求头检查、读取正文期间凭据被撤销的 HTTP 查询。
+    #[tokio::test]
+    async fn request_body_must_still_be_authorized() {
+        let (_lifetime, stopped) = watch::channel(());
+        let hub = Hub::new(stopped, Settings::default(), false);
+        let old = Access {
+            token: gyre::new_token(),
+            read_only: true,
+        };
+        let response = http(
+            State(hub),
+            Extension(old),
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":7,"method":"instances.list"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 }

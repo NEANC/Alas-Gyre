@@ -36,6 +36,7 @@ enum Message {
     Opened(window::Id),
     Theme(theme::Mode),
     Detected(u64, Route, Option<String>),
+    ExternalSettings(u64),
     GatewayStopped(u64, String),
     Snapshot(u64, Transport, Snapshot),
     Control(u64, String, Action),
@@ -208,6 +209,19 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// 其他客户端保存后丢弃旧连接，避免用旧凭据重新启动内置服务。
+    fn reload_settings(&mut self) -> bool {
+        if self.panel.pending.is_empty()
+            && let Ok(latest) = Settings::load()
+            && latest != self.settings
+        {
+            self.settings = latest;
+            self.disconnect();
+            return true;
+        }
+        false
+    }
+
     /// 校验配置，保持注册表和配置文件一致。
     fn save(&mut self, confirmed: bool) -> anyhow::Result<()> {
         let Some(form) = self.draft.as_mut() else {
@@ -233,7 +247,7 @@ impl App {
         if startup_changed {
             platform::autostart(draft.autostart)?;
         }
-        if let Err(error) = draft.save() {
+        if let Err(error) = draft.save(&self.settings) {
             if startup_changed {
                 platform::autostart(self.settings.autostart)?;
             }
@@ -272,6 +286,15 @@ impl App {
             Message::Detected(generation, route, warning) => {
                 if generation == self.generation {
                     return self.select_gateway(route, warning);
+                }
+            }
+            Message::ExternalSettings(generation) => {
+                if generation == self.generation {
+                    let changed = self.draft.is_none() && self.reload_settings();
+                    return Task::batch([
+                        self.layout(false),
+                        gateway::check(self.settings.clone(), self.generation, !changed),
+                    ]);
                 }
             }
             Message::GatewayStopped(generation, error) => {
@@ -343,7 +366,14 @@ impl App {
             }
             Message::Settings => {
                 self.notice = None;
+                let changed = self.reload_settings();
                 self.draft = Some(Draft::new(&self.settings));
+                if changed {
+                    return Task::batch([
+                        self.layout(false),
+                        gateway::check(self.settings.clone(), self.generation, false),
+                    ]);
+                }
                 return self.layout(false);
             }
             Message::Cancel => {

@@ -1,6 +1,7 @@
 /target/
 /docs/superpowers/
 settings.json
+settings.json.lock
 config.json
 gyre_runtime/
 .gyre_*
