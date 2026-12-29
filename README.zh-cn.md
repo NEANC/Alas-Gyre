@@ -1,326 +1,50 @@
 # Alas-Gyre
 
-**面向 AzurLaneAutoScript 的轻量桌面控制端。**
+用一个 Windows 小窗口查看 AzurLaneAutoScript（ALAS）实例、当前任务和调度状态。桌面端采用 Rust 和 Iced，界面为简体中文，跟随系统明暗模式。
 
-Alas-Gyre 为 ALAS 用户提供更清晰的日常操作方式：生成外置 `gyre_runtime`，通过 Gyre 启动器启动 ALAS，然后在桌面客户端集中管理配置、状态、日志、截图和 Runtime 更新。Alas-Gyre 不修改 ALAS 官方源码。
+[English](README.md) · [本地网关 API](docs/api.md) · [GPL-3.0](LICENSE)
 
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
-[![PySide6](https://img.shields.io/badge/PySide6-Qt-41CD52?style=flat-square&logo=qt&logoColor=white)](https://pypi.org/project/PySide6/)
-[![Client](https://img.shields.io/badge/Client-Windows%20%7C%20macOS%20%7C%20Linux-64748B?style=flat-square)](#客户端使用)
-[![Host](https://img.shields.io/badge/ALAS%20Host-Windows%20%7C%20Linux-0F766E?style=flat-square)](#alas-运行端设置)
-[![License](https://img.shields.io/badge/License-GPL--3.0-F97316?style=flat-square)](LICENSE)
+<img src="docs/images/panel.png" width="358" alt="示例配置及启动和停止按钮"> <img src="docs/images/compact.png" width="268" alt="置顶悬浮窗">
 
-[English](README.md)
+## 第一次使用
 
----
+1. 正常启动 ALAS。在运行桌面端的电脑上，用浏览器确认能打开原生 WebUI。
+2. 解压 `Alas-Gyre-Windows-x64.zip`。将 `Alas-Gyre.exe` 和 `gyre-gateway.exe` 放在同一目录，双击 `Alas-Gyre.exe`。
+3. 在设置页填入 WebUI 根地址和可选的原生密码，点击「保存」。默认地址为 `http://127.0.0.1:22267`，支持 HTTP 和 HTTPS。地址中不要包含账号、路径或查询参数。
+4. 等待实例列表出现。点击行尾按钮启动或停止调度，右击实例行后点击「重启」。双击实例行或点击「打开 WebUI」即可在浏览器查看 ALAS 日志、截图和配置。
 
-## 界面预览
+如果 ALAS 运行在另一台机器，填写本机能访问且支持 WebSocket 的 WebUI 地址。远端只监听 `127.0.0.1` 时，直接填写远端局域网 IP 无法连接。请使用已有的安全访问入口。只向可信的 WebUI 提交密码，跨主机连接优先使用 HTTPS。
 
-### 初始化向导
+<img src="docs/images/settings.png" width="358" alt="连接、开机自启动、托盘和置顶设置">
 
-<img src="docs/images/init_preview.png" alt="Overlay Runtime 初始化向导" width="680"/>
+## 日常操作
 
-### 主控制台
+- 「悬浮窗」切换为紧凑置顶视图。点击「主界面」即可返回。可在设置中另行开启主窗口置顶和 Windows 登录自启动。
+- 默认关闭窗口后隐藏到系统托盘。左击托盘图标恢复主界面，右击可切换视图或退出。
+- 离线时暂停控制并自动重连。如果操作结果未确认，先等待状态刷新或打开 WebUI 核对，再决定是否再次操作。
 
-<img src="docs/images/ui_preview.png" alt="Alas-Gyre 主控制台" width="294"/>
+## 网关做什么
 
-### 多配置控制
+桌面端自动启动本机网关，退出时一并关闭。也可以先单独运行 `gyre-gateway.exe`，供脚本和桌面复用。独立启动的进程可用 Ctrl+C 退出。
 
-<img src="docs/images/multi_preview.png" alt="多配置控制" width="294"/>
+网关集中读取原生 WebUI 的实例状态，把启动、停止和重启请求转换为当前 PyWebIO 会话内的按钮操作。客户端优先使用 WebSocket，连接失败时通过 HTTP 调用相同的 JSON-RPC 方法。网关到 ALAS 仍需原生 WebSocket。协议变化可能造成状态未知或控制不可用。
 
-### 设置
+网关只监听 `127.0.0.1:27667`，默认端口可在配置文件修改。桌面和网关共用 `%APPDATA%\Alas-Gyre\settings.json`，也可以用 `GYRE_CONFIG` 指定文件路径。**WebUI 密码和自动生成的本机令牌以明文保存，请勿共享配置文件。** 修改网关端口和令牌前，请退出桌面和网关。
 
-<img src="docs/images/settings_preview.png" alt="系统设置" width="720"/>
+## 从旧版升级
 
-### 日志
+将新版解压到独立目录，重新填写 WebUI 地址。新版不读取旧版 `config.json`，不需要安装 Python、写入 ALAS 目录、替换启动命令或部署额外运行时。它不会清理服务器上已有的文件或服务。原生页面附带的日志内容会被忽略，网关没有日志接口。
 
-<img src="docs/images/log_preview.png" alt="日志查看器" width="680"/>
+## 从源码构建
 
-### 悬浮监控
-
-<img src="docs/images/float_preview.png" alt="悬浮监控窗口" width="260"/>
-
-## Alas-Gyre 是什么？
-
-Alas-Gyre 是给 ALAS 用户使用的桌面客户端。它不会替换 ALAS 官方文件，而是生成一个可移动的 `gyre_runtime` 目录，并通过启动器在 ALAS 启动时加载 Overlay Runtime。
-
-这样可以在不影响 ALAS 更新的前提下增加日常控制能力：启动/停止配置、查看状态、打开日志、查看错误截图、更新 Runtime，以及使用悬浮监控窗口。
-
-## 功能特性
-
-- **Overlay Runtime**：启动时接入 ALAS，不修改 ALAS 官方源码。
-- **远程控制**：从桌面客户端控制 Windows 或 Linux 设备上的 ALAS。
-- **多配置面板**：集中显示多个 ALAS 配置，并可分别启动、停止和查看状态。
-- **任务名称显示**：可选显示当前任务名，支持任务名翻译和长文本滚动。
-- **日志与截图**：在客户端查看运行日志和错误截图。
-- **悬浮监控**：提供置顶小窗，支持透明度和点击穿透。
-- **Runtime 更新**：首次部署后，可通过更新服务维护启动器、Overlay 和 Updater。
-- **Runtime 维护**：支持日志轮转和低内存温和清理，适合长期运行。
-- **稳定桌面体验**：托盘菜单、设置入口、深色/浅色主题和初始化向导。
-
-## 平台支持
-
-| 组件 | Windows | macOS | Linux |
-| --- | --- | --- | --- |
-| Alas-Gyre 桌面客户端 | Release exe 或源码运行 | 源码运行 | 源码运行 |
-| ALAS 运行端启动器 | `start_gyre_alas.bat` | 暂不作为目标平台 | `start_gyre_alas.sh` |
-| Runtime 更新服务 | 支持 | 暂不作为目标平台 | 支持 |
-| 开机自启动 | 通过启动器/系统方式 | 暂不作为目标平台 | systemd / OpenRC |
-
-macOS/Linux 桌面客户端目前以 Python + PySide6 源码运行方式使用。正式打包发布主要面向 Windows。
-
-## 快速开始
-
-### 1. 生成 `gyre_runtime`
-
-打开 Alas-Gyre，按照初始化向导生成 `gyre_runtime`。连接测试是可选项，可以等 ALAS 通过启动器启动后再测试。
-
-### 2. 将 Runtime 放在 ALAS 目录外
-
-把 `gyre_runtime` 复制到运行 ALAS 的设备上。建议放在 ALAS 官方目录外，避免 ALAS 更新时被覆盖或删除。
-
-### 3. 通过 Gyre 启动器启动 ALAS
-
-Windows 运行端：
-
-```bat
-start_gyre_alas.bat
-```
-
-Linux 运行端：
-
-```bash
-chmod +x start_gyre_alas.sh
-./start_gyre_alas.sh
-```
-
-在启动器菜单中选择 ALAS 根目录，然后选择启动方式。Linux 支持后台启动并查看实时日志，或仅后台启动。
-
-### 4. 回到桌面客户端连接
-
-回到 Alas-Gyre，根据需要在设置中填写主机信息，并执行可选连接测试。
-
-## 客户端使用
-
-### Windows 客户端
-
-推荐直接下载 Windows Release exe 运行。
-
-也可以从源码运行：
+准备稳定版 Rust 和对应的 Windows 链接工具链。在仓库根目录运行以下命令，两个程序都会生成在 `target/release`。
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python main.py
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+.\target\release\Alas-Gyre.exe
 ```
 
-### macOS 客户端
-
-从源码运行：
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python main.py
-```
-
-需要 Python 3.10+。
-
-### Linux 桌面客户端
-
-从源码运行：
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python main.py
-```
-
-如果 Qt 因 XCB platform plugin 无法启动，请为当前发行版安装缺失的 Qt/XCB 运行库。
-
-## ALAS 运行端设置
-
-### Windows 运行端
-
-1. 将 `gyre_runtime` 放到 ALAS 目录外的稳定位置。
-2. 运行 `start_gyre_alas.bat`。
-3. 在菜单中选择 ALAS 根目录。
-4. 以前台或后台模式启动 ALAS。
-5. 之后继续通过 Gyre 启动器启动 ALAS。
-
-### Linux 运行端
-
-1. 将 `gyre_runtime` 上传到 ALAS 目录外的稳定位置。
-2. 执行：
-
-```bash
-chmod +x start_gyre_alas.sh
-./start_gyre_alas.sh
-```
-
-3. 在终端菜单中选择 ALAS 根目录。
-4. 选择“启动 ALAS 并查看日志”或“启动 ALAS（后台）”。两种方式都在独立会话中运行 ALAS。
-5. 通过启动器菜单查看状态、停止/重启 ALAS、管理 Runtime 更新服务和安装开机自启动。
-
-`Ctrl+C` 退出日志查看或管理菜单不会停止 ALAS；关闭终端或断开 SSH 也不会向独立会话中的服务发送终端挂断信号。需要停止 ALAS 时，请重新打开启动器并选择菜单 3。系统的会话清理策略仍可能终止用户进程，需要长期托管时建议安装开机自启动服务。
-
-Linux 自启动支持 Debian/Ubuntu 等 systemd 环境，以及 Alpine 等 OpenRC 环境。安装自启动前，启动器会自动安装/检查常用 Linux 依赖。
-
-## Runtime 更新
-
-首次部署完成后，可以在设置页更新远端 Overlay Runtime。
-
-- 默认更新服务监听地址：`0.0.0.0:22268`，支持局域网访问。
-- 可通过启动器菜单管理：查看状态、启动、停止、重启。
-- 使用初始化向导生成的同一个 Gyre Token。
-- 只传输发生变化的 Runtime 文件。
-- 更新后需要通过启动器重启 ALAS 才会生效。
-- 如果更新了更新服务自身，还需在启动器中选择“重启更新服务”。
-- 不建议把更新服务端口暴露到公网。
-
-## 升级说明
-
-从旧版本升级时建议按以下流程执行。
-
-### 1. 升级桌面客户端
-
-Windows 用户下载新版 Release exe 后替换旧版即可。源码用户执行：
-
-```bash
-git pull
-python -m pip install -r requirements.txt
-python main.py
-```
-
-### 2. 升级 `gyre_runtime`
-
-推荐使用客户端设置页更新：
-
-1. 打开 **设置**。
-2. 确认主机 IP、更新端口和 API Token。
-3. 点击 **更新 Runtime**。
-4. 等待更新结果。
-5. 通过 Gyre 启动器重启 ALAS，使新的 Overlay 生效。
-
-如果更新服务不可用，使用手动方式：
-
-1. 打开初始化向导，重新生成 `gyre_runtime`。
-2. 将新的 `gyre_runtime` 上传或复制到 ALAS 运行端，仍然放在 ALAS 官方目录外。
-3. 保持 API Token 一致，或同步修改客户端设置中的 Token。
-4. 运行启动器并重启 ALAS。
-
-### 3. Web-Scrcpy 网关接口升级
-
-本版本新增给 Web-Scrcpy 后端使用的网关接口：
-
-```text
-GET  /api/gyre/config?config=<name>
-PUT  /api/gyre/config?config=<source>&target=<target>
-POST /api/gyre/restart?config=<name>
-```
-
-升级 `gyre_runtime` 并重启 ALAS 后，Web-Scrcpy 后端可以携带 Gyre Token 调用这些接口。不要把 Gyre Token 暴露给浏览器，也不要让浏览器直接调用 Gyre Runtime。Web-Scrcpy 仍然需要自己维护用户与 ALAS 配置的绑定关系，并且只把用户绑定的配置名传给 Gyre Runtime。
-
-Web-Scrcpy 验证清单：
-
-- 普通用户不能调用 `/api/gyre/configs`；
-- 普通用户只能使用自己绑定的配置名；
-- 保存配置时请求体使用 `{"data": {...}}`；
-- 错误恢复优先调用 `/api/gyre/restart`，不要再依赖手动 stop/start 组合。
-
-### 4. 启动器变更后重新安装 Linux 自启动
-
-如果新版修改了 `start_gyre_alas.sh`，需要重新安装服务：
-
-```bash
-cd /path/to/gyre_runtime
-chmod +x start_gyre_alas.sh
-./start_gyre_alas.sh
-```
-
-然后选择：
-
-```text
-8) 卸载开机自启动
-7) 安装开机自启动
-```
-
-检查 systemd：
-
-```bash
-systemctl status alas-gyre-overlay --no-pager
-journalctl -u alas-gyre-overlay -n 100 --no-pager
-```
-
-检查 OpenRC：
-
-```bash
-rc-update show default | grep alas
-rc-service alas-gyre-overlay status
-tail -n 100 /path/to/gyre_runtime/.gyre_alas.log
-```
-
-如果 Alpine 运行在 Docker、WSL 或 chroot 中，且 OpenRC 不是 PID 1，`rc-update` 可能能安装服务，但容器启动时不会自动运行服务。此时需要由宿主机、面板或容器 supervisor 拉起脚本。
-
-### 5. 升级后验证
-
-- 桌面客户端可以连接 `/api/gyre/health`。
-- health 响应中包含 `memory_watchdog`。
-- `.gyre_alas.log` 达到配置大小后会轮转。
-- 托盘右键菜单包含 **系统设置**。
-- 多配置较多时，主界面底部工具栏仍保持可见。
-
-## 常见问题
-
-### Overlay API 不可用
-
-请通过 `start_gyre_alas.bat` 或 `start_gyre_alas.sh` 启动 ALAS，然后重新测试连接。
-
-### Token 不一致
-
-重新生成 `gyre_runtime`，或在设置中更新远端 Runtime，然后通过启动器重启 ALAS，确保桌面客户端和 Runtime 使用同一个 Token。
-
-### Runtime 更新服务不可达
-
-在 ALAS 所在设备上打开启动器菜单，启动或重启更新服务。确认局域网防火墙允许更新端口，并确认端口和 Token 与设置页一致。
-
-### Linux 自启动无效
-
-确认主机实际使用 systemd 或 OpenRC 作为 init 系统。Docker、WSL、chroot 环境即使可以安装 service 文件，也通常不会自动运行开机服务。
-
-### Linux GUI 无法启动
-
-安装当前发行版缺失的 Qt/XCB 运行库。这通常表示 Python 依赖已经安装，但桌面环境缺少 Qt 平台库。
-
-### 任务名称显示过多
-
-在设置中关闭 **显示任务名称**。主界面和悬浮窗仍会自动滚动过长的配置名。
-
-## 开发
-
-从源码运行：
-
-```bash
-python -m venv .venv
-source .venv/bin/activate  # Windows: .venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python main.py
-```
-
-构建 Windows 包：
-
-```powershell
-pip install -r requirements-dev.txt
-python -m PyInstaller Alas-Gyre.spec --noconfirm
-```
-
-## 许可证
-
-Alas-Gyre 基于 [GNU General Public License v3.0](LICENSE) 发布。
+自动测试使用隔离配置和模拟 WebUI，不需要真实 ALAS。

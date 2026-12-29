@@ -1,2 +1,0 @@
-"""Alas-Gyre application package."""
-
